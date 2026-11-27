@@ -16,6 +16,7 @@
 #include "stats.h"
 #include "util.h"
 
+#include <stdalign.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -65,10 +66,35 @@ typedef struct HashStore {
 	int8_t move;
 } HashStore;
 
+/**
+ * HASH_PADDED_ENTRY: pad a Hash entry from 24 to 32 bytes, so that a bucket of
+ * HASH_N_WAY = 4 ways is 128 instead of 96 bytes.
+ * Off by default: it costs 33% more memory (50 -> 67 MB at -h 21) and, because
+ * a bucket starts at an arbitrary entry index and not at a bucket boundary, it
+ * does *not* reduce the number of cache lines a probe touches (see the comment
+ * in hash_prefetch()): 32 bytes entries give a 128 bytes span at offset 0 or 32
+ * modulo 64, ie 2 or 3 lines (2.5 on average), while 24 bytes entries give a 96
+ * bytes span at offset 0, 8, 16, 24, 32, 40, 48 or 56, ie 2 lines for 5 of the
+ * 8 alignments and 3 lines for the 3 others (2.375 on average).
+ */
+#ifndef HASH_PADDED_ENTRY
+	#define HASH_PADDED_ENTRY 0
+#endif
+
+#if HASH_PADDED_ENTRY
+	#define HASH_ENTRY_ALIGN alignas(32)
+#else
+	#define HASH_ENTRY_ALIGN
+#endif
+
 /** Hash  : item stored in the hash table*/
 typedef struct Hash {
-	HASH_COLLISIONS(uint64_t key;) //<- collision counter
+#if (HASH_COLLISIONS(1)+0)
+	HASH_ENTRY_ALIGN uint64_t key; //<- collision counter
 	Board board;                   //<- the full Othello board
+#else
+	HASH_ENTRY_ALIGN Board board;  //<- the full Othello board
+#endif
 	HashData data;                 //<- stored search results
 } Hash;
 
@@ -83,6 +109,7 @@ typedef struct HashTable {
 	HASH_STATS(uint64_t n_store;) /*!< number of stores */
 	uint32_t spin_mask;           /*!< a bit mask for lock entries */
 	uint8_t date;                 /*!< date */
+	bool lockless;                /*!< true when a single thread uses the table: skip the spinlocks */
 } HashTable;
 
 /* declaration */
@@ -90,6 +117,7 @@ void hash_init(HashTable*, const size_t);
 void hash_init_thread_local(HashTable*, const size_t);
 void hash_cleanup(HashTable*);
 void hash_clear(HashTable*);
+void hash_set_lock_mode(HashTable*, const int);
 void hash_free(HashTable*);
 void hash_prefetch(HashTable*, const uint64_t);
 void hash_store(HashTable*, const Board*, const uint64_t, const HashStore*);
