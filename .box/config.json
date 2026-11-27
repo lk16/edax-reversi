@@ -1,0 +1,12 @@
+{
+  "cpus": "4",
+  "docker_size": "10g",
+  "kit": ".box/kit",
+  "memory": "4g",
+  "model": "claude-opus-5-5",
+  "name": "",
+  "prompt_file": "",
+  "required_mounts": {},
+  "root_size": "10g",
+  "template": "edax-sandbox:1"
+}
