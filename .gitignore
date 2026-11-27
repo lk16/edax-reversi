@@ -20,3 +20,4 @@ bcnttest.*
 
 .box/mounts.json
 .box/repos.json
+bench/sampler.so
