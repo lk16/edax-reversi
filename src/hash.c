@@ -32,6 +32,36 @@
 #include <stdio.h>
 #include <string.h>
 
+/**
+ * @brief Tell if the hashtables are used by a single search thread.
+ *
+ * With a single search thread, no other thread can ever observe or modify an
+ * entry, so the spinlocks protecting the (non atomic) 24 bytes entries are
+ * pure overhead: on weakly ordered targets each lock/unlock pair is an
+ * exclusive load/store loop plus two memory barriers.
+ * options.n_task is the number of tasks any search is allowed to use; it is
+ * kept in sync with the task stacks by search_set_task_number().
+ *
+ * @return true when locking the hashtable entries is unnecessary.
+ */
+static bool hash_is_single_threaded(void)
+{
+	return options.n_task <= 1;
+}
+
+/**
+ * @brief Get the spinlock guarding an entry, or NULL if no locking is needed.
+ *
+ * @param hash_table Hash table.
+ * @param hash_code Hash code.
+ * @return the spinlock to use, or NULL when the table is lockless.
+ */
+static inline SpinLock* hash_spin(const HashTable *hash_table, const uint64_t hash_code)
+{
+	if (hash_table->lockless) return NULL;
+	return hash_table->spin + (hash_code & hash_table->spin_mask);
+}
+
 /** HashData init value */
 const HashData HASH_DATA_INIT = {{{0, 0, 0, 0}}, -SCORE_INF, SCORE_INF, {NOMOVE, NOMOVE}};
 #if (HASH_COLLISIONS(1)+0)
@@ -71,6 +101,7 @@ void hash_init(HashTable *hash_table, const size_t size)
 	hash_table->spin = (SpinLock*) malloc(n_spin * sizeof (SpinLock));
 	for (uint32_t i = 0; i < n_spin; ++i) spinlock_init(hash_table->spin + i);
 	info("[ init hashtable with %u spinlock]\n", n_spin);
+	hash_table->lockless = hash_is_single_threaded();
 
 	HASH_STATS(hash_table->n_try   = 0;)
 	HASH_STATS(hash_table->n_found = 0;)
@@ -149,6 +180,8 @@ void hash_clear(HashTable *hash_table)
 
 	if (hash_table->date == 127) hash_cleanup(hash_table);
 	++hash_table->date;
+	// refresh the locking mode: the task number may have changed since hash_init().
+	if (hash_table->spin != NULL) hash_table->lockless = hash_is_single_threaded();
 	info("[clearing hashtable -> date = %d]\n", hash_table->date);
 	assert(hash_table->date > 0 && hash_table->date <= 127);
 }
@@ -303,13 +336,13 @@ static void hash_new(Hash *hash, SpinLock *spin, const uint64_t hash_code, const
 static void hash_new(Hash *hash, SpinLock *spin, const Board* board, const HashStore *store)
 #endif
 {
-	spinlock_lock(spin);
+	if (spin != NULL) spinlock_lock(spin);
 	HASH_STATS(if (store->draft.u1.date == hash->data.draft.u1.date) ++statistics.n_hash_remove;)
 	HASH_STATS(++statistics.n_hash_new;)
 	HASH_COLLISIONS(hash->key = hash_code;)
 	hash->board = *board;
 	data_new(&hash->data, store);
-	spinlock_unlock(spin);
+	if (spin != NULL) spinlock_unlock(spin);
 }
 
 /**
@@ -335,14 +368,14 @@ static void hash_set(Hash *hash, SpinLock *spin, const uint64_t hash_code, const
 static void hash_set(Hash *hash, SpinLock *spin, const Board *board, const HashData* data)
 #endif
 {
-	spinlock_lock(spin);
+	if (spin != NULL) spinlock_lock(spin);
 	HASH_STATS(if (data->draft.u1.date == hash->data.draft.u1.date) ++statistics.n_hash_remove;)
 	HASH_STATS(++statistics.n_hash_new;)
 	HASH_COLLISIONS(hash->key = hash_code;)
 	hash->board = *board;
 	hash->data = *data;
 	assert(hash->data.upper >= hash->data.lower);
-	spinlock_unlock(spin);
+	if (spin != NULL) spinlock_unlock(spin);
 }
 
 
@@ -365,16 +398,25 @@ static void hash_set(Hash *hash, SpinLock *spin, const Board *board, const HashD
  * @param move Best move.
  * @return true if an entry has been updated, false otherwise.
  */
+static inline void data_merge(HashData *data, const HashStore *store)
+{
+	if (data->draft.u2.depth_selectivity == store->draft.u2.depth_selectivity) data_update(data, store);
+	else data_upgrade(data, store);
+	if (data->lower > data->upper) data_new(data, store);
+}
+
 static bool hash_update(Hash *hash, SpinLock *spin, const Board *board, const HashStore *store)
 {
 	bool ok = false;
 
 	if (board_equal(&hash->board, board)) {
+		if (spin == NULL) { // single threaded: no concurrent writer, no need to double check
+			data_merge(&hash->data, store);
+			return true;
+		}
 		spinlock_lock(spin);
 		if (board_equal(&hash->board, board)) {
-			if (hash->data.draft.u2.depth_selectivity == store->draft.u2.depth_selectivity) data_update(&hash->data,  store);
-			else data_upgrade(&hash->data, store);
-			if (hash->data.lower > hash->data.upper) data_new(&hash->data, store);
+			data_merge(&hash->data, store);
 			ok = true;
 		}
 		spinlock_unlock(spin);
@@ -407,6 +449,10 @@ static bool hash_replace(Hash *hash, SpinLock *spin, const Board *board, const H
 
 	// double check locking.
 	if (board_equal(&hash->board, board)) {
+		if (spin == NULL) { // single threaded: no concurrent writer, no need to double check
+			data_new(&hash->data, store);
+			return true;
+		}
 		spinlock_lock(spin);
 		if (board_equal(&hash->board, board)) {
 			data_new(&hash->data, store);
@@ -430,21 +476,30 @@ static bool hash_replace(Hash *hash, SpinLock *spin, const Board *board, const H
  * @param upper Upper score bound.
  * @param move Best move.
  */
+static inline void data_reset(HashData *dest, const HashData *data)
+{
+	if (dest->draft.u2.depth_selectivity == data->draft.u2.depth_selectivity) {
+		dest->draft.u2.cost_date = data->draft.u2.cost_date;
+		dest->lower = MAX(dest->lower, data->lower);
+		dest->upper = MIN(dest->upper, data->upper);
+	} else {
+		*dest = *data;
+	}
+}
+
 static bool hash_reset(Hash *hash, SpinLock *spin, const Board *board, const HashData *data)
 {
 	bool ok = false;
 
 	// double check locking.
 	if (board_equal(&hash->board, board)) {
+		if (spin == NULL) { // single threaded: no concurrent writer, no need to double check
+			data_reset(&hash->data, data);
+			return true;
+		}
 		spinlock_lock(spin);
 		if (board_equal(&hash->board, board)) {
-			if (hash->data.draft.u2.depth_selectivity == data->draft.u2.depth_selectivity) {
-				hash->data.draft.u2.cost_date = data->draft.u2.cost_date;
-				hash->data.lower = MAX(hash->data.lower, data->lower);
-				hash->data.upper = MIN(hash->data.upper, data->upper);
-			} else {
-				hash->data = *data;
-			}
+			data_reset(&hash->data, data);
 			ok = true;
 		}
 		spinlock_unlock(spin);
@@ -470,7 +525,7 @@ void hash_feed(HashTable *hash_table, const Board *board, const uint64_t hash_co
 	int i;
 
 	worst = hash = hash_table->hash + (hash_code & hash_table->hash_mask);
-	spin = hash_table->spin + (hash_code & hash_table->spin_mask);
+	spin = hash_spin(hash_table, hash_code);
 	if (hash_reset(hash, spin, board, data)) return;
 
 	for (i = 1; i < HASH_N_WAY; ++i) {
@@ -517,7 +572,7 @@ void hash_store(HashTable *hash_table, const Board *board, const uint64_t hash_c
 	SpinLock *spin;
 
 	worst = hash = hash_table->hash + (hash_code & hash_table->hash_mask);
-	spin = hash_table->spin + (hash_code & hash_table->spin_mask);
+	spin = hash_spin(hash_table, hash_code);
 	if (hash_update(hash, spin, board, store)) return;
 
 	for (i = 1; i < HASH_N_WAY; ++i) {
@@ -551,7 +606,7 @@ void hash_force(HashTable *hash_table, const Board *board, const uint64_t hash_c
 	SpinLock *spin;
 
 	worst = hash = hash_table->hash + (hash_code & hash_table->hash_mask);
-	spin = hash_table->spin + (hash_code & hash_table->spin_mask);
+	spin = hash_spin(hash_table, hash_code);
 	if (hash_replace(hash, spin, board, store)) return;
 
 	for (i = 1; i < HASH_N_WAY; ++i) {
@@ -586,19 +641,26 @@ bool hash_get(HashTable *hash_table, const Board *board, const uint64_t hash_cod
 	HASH_COLLISIONS(++statistics.n_hash_n;)
 	HASH_STATS(hash_table->n_try++;)
 	hash = hash_table->hash + (hash_code & hash_table->hash_mask);
-	spin = hash_table->spin + (hash_code & hash_table->spin_mask);
+	spin = hash_spin(hash_table, hash_code);
 	for (i = 0; i < HASH_N_WAY; ++i) {
 		HASH_COLLISIONS(if (hash->key == hash_code) {)
-		HASH_COLLISIONS(	spinlock_lock(spin);)
+		HASH_COLLISIONS(	if (spin != NULL) spinlock_lock(spin);)
 		HASH_COLLISIONS(	if (hash->key == hash_code && !board_equal(&hash->board, board)) {)
 		HASH_COLLISIONS(		++statistics.n_hash_collision;)
 		HASH_COLLISIONS(		printf("key = %" PRIu64 "\n", hash_code);)
 		HASH_COLLISIONS(		board_print(board, WHITE, stdout);)
 		HASH_COLLISIONS(		board_print(&hash->board, WHITE, stdout);)
 		HASH_COLLISIONS(	})
-		HASH_COLLISIONS(	spinlock_unlock(spin);)
+		HASH_COLLISIONS(	if (spin != NULL) spinlock_unlock(spin);)
 		HASH_COLLISIONS(})
 		if (board_equal(&hash->board, board)) {
+			if (spin == NULL) { // single threaded: no concurrent writer, no need to double check
+				*data = hash->data;
+				HASH_STATS(++statistics.n_hash_found;)
+				HASH_STATS(hash_table->n_found++;)
+				hash->data.draft.u1.date = hash_table->date;
+				return true;
+			}
 			spinlock_lock(spin);
 			if (board_equal(&hash->board, board)) {
 				*data = hash->data;
@@ -694,6 +756,7 @@ void hash_init_thread_local(HashTable *hash_table, const size_t size) {
 	}
 	hash_table->hash_mask = size - 1;
 	hash_table->spin = NULL;
+	hash_table->lockless = true;
 	hash_cleanup(hash_table);
 
 	//spin stuff is unused

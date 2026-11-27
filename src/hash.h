@@ -83,6 +83,7 @@ typedef struct HashTable {
 	HASH_STATS(uint64_t n_store;) /*!< number of stores */
 	uint32_t spin_mask;           /*!< a bit mask for lock entries */
 	uint8_t date;                 /*!< date */
+	bool lockless;                /*!< true when a single thread uses the table: skip the spinlocks */
 } HashTable;
 
 /* declaration */
