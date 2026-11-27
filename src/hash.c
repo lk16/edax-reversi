@@ -460,6 +460,19 @@ static void hash_set(Hash *hash, SpinLock *spin, const Board *board, const HashD
 
 
 /**
+ * @brief Merge a store into an existing hash entry data.
+ *
+ * @param data Hash data to update in place.
+ * @param store Data to merge in.
+ */
+static inline void data_merge(HashData *data, const HashStore *store)
+{
+	if (data->draft.u2.depth_selectivity == store->draft.u2.depth_selectivity) data_update(data, store);
+	else data_upgrade(data, store);
+	if (data->lower > data->upper) data_new(data, store);
+}
+
+/**
  * @brief update the hash entry
  *
  * This implementation tries to be robust against concurrency using a spin lock,
@@ -478,13 +491,6 @@ static void hash_set(Hash *hash, SpinLock *spin, const Board *board, const HashD
  * @param move Best move.
  * @return true if an entry has been updated, false otherwise.
  */
-static inline void data_merge(HashData *data, const HashStore *store)
-{
-	if (data->draft.u2.depth_selectivity == store->draft.u2.depth_selectivity) data_update(data, store);
-	else data_upgrade(data, store);
-	if (data->lower > data->upper) data_new(data, store);
-}
-
 static bool hash_update(Hash *hash, SpinLock *spin, const Board *board, const HashStore *store)
 {
 	bool ok = false;
@@ -544,17 +550,10 @@ static bool hash_replace(Hash *hash, SpinLock *spin, const Board *board, const H
 }
 
 /**
- * @brief Reset an hash entry from new data values.
+ * @brief Reset an existing hash entry data from new data values.
  *
- * @param hash Hash Entry.
- * @param spin spin.
- * @param hash_code Hash code.
- * @param date Hash date.
- * @param depth Search depth.
- * @param selectivity Search selectivity.
- * @param lower Lower score bound.
- * @param upper Upper score bound.
- * @param move Best move.
+ * @param dest Hash data to reset in place.
+ * @param data New data values.
  */
 static inline void data_reset(HashData *dest, const HashData *data)
 {
@@ -567,6 +566,19 @@ static inline void data_reset(HashData *dest, const HashData *data)
 	}
 }
 
+/**
+ * @brief Reset an hash entry from new data values.
+ *
+ * @param hash Hash Entry.
+ * @param spin spin.
+ * @param hash_code Hash code.
+ * @param date Hash date.
+ * @param depth Search depth.
+ * @param selectivity Search selectivity.
+ * @param lower Lower score bound.
+ * @param upper Upper score bound.
+ * @param move Best move.
+ */
 static bool hash_reset(Hash *hash, SpinLock *spin, const Board *board, const HashData *data)
 {
 	bool ok = false;
