@@ -35,6 +35,10 @@
 /** size in bytes of a bucket, ie of the HASH_N_WAY entries read by a probe */
 #define HASH_BUCKET_SIZE (HASH_N_WAY * (ptrdiff_t) sizeof (Hash))
 
+#if !(HASH_COLLISIONS(1)+0)
+	static_assert(sizeof (Hash) == (HASH_PADDED_ENTRY ? 32 : 24), "unexpected Hash entry size");
+#endif
+
 /**
  * @brief Tell if the hashtables are used by a single search thread.
  *
@@ -129,35 +133,71 @@ void hash_cleanup(HashTable *hash_table)
 
 	#if defined(__AVX__)
 
-		assert(sizeof(Hash) == 24 && ((uint64_t)hash_table->hash & 0x1f) == 0);
+		#if HASH_PADDED_ENTRY // one entry per vector
 
-		alignas(32) Hash hash_init[4] = {HASH_INIT, HASH_INIT, HASH_INIT, HASH_INIT};
-		__m256i h0, h1, h2, *h = (__m256i*) hash_init;
+			assert(sizeof(Hash) == 32 && ((uint64_t)hash_table->hash & 0x1f) == 0);
 
-		h0 = _mm256_load_si256(h);
-		h1 = _mm256_load_si256(h + 1);
-		h2 = _mm256_load_si256(h + 2);
-		h = (__m256i*) hash_table->hash;
-		for (; i < hash_size - 4; i += 4, h += 3) {
-			_mm256_stream_si256(h, h0);
-			_mm256_stream_si256(h + 1, h1);
-			_mm256_stream_si256(h + 2, h2);
-		}
+			alignas(32) Hash hash_init;
+			memset(&hash_init, 0, sizeof hash_init); // zero the padding bytes too
+			hash_init = HASH_INIT;
+			__m256i h0 = _mm256_load_si256((const __m256i*) &hash_init);
+			__m256i *h = (__m256i*) hash_table->hash;
+
+			for (; i < hash_size; ++i, ++h) {
+				_mm256_stream_si256(h, h0);
+			}
+
+		#else // 4 entries per 3 vectors
+
+			assert(sizeof(Hash) == 24 && ((uint64_t)hash_table->hash & 0x1f) == 0);
+
+			alignas(32) Hash hash_init[4] = {HASH_INIT, HASH_INIT, HASH_INIT, HASH_INIT};
+			__m256i h0, h1, h2, *h = (__m256i*) hash_init;
+
+			h0 = _mm256_load_si256(h);
+			h1 = _mm256_load_si256(h + 1);
+			h2 = _mm256_load_si256(h + 2);
+			h = (__m256i*) hash_table->hash;
+			for (; i < hash_size - 4; i += 4, h += 3) {
+				_mm256_stream_si256(h, h0);
+				_mm256_stream_si256(h + 1, h1);
+				_mm256_stream_si256(h + 2, h2);
+			}
+
+		#endif
 
 	#else // __SSE2__
 
-		Hash hash_init[2] = {HASH_INIT, HASH_INIT};
+		#if HASH_PADDED_ENTRY // one entry per 2 vectors
 
-		__m128i h0, h1, h2, *h = (__m128i*) hash_init;
-		h0 = _mm_load_si128(h);
-		h1 = _mm_load_si128(h + 1);
-		h2 = _mm_load_si128(h + 2);
-		h = (__m128i*) hash_table->hash;
-		for (; i < hash_size - 2; i += 2, h += 3) {
-			_mm_stream_si128(h, h0);
-			_mm_stream_si128(h + 1, h1);
-			_mm_stream_si128(h + 2, h2);
-		}
+			alignas(32) Hash hash_init;
+			memset(&hash_init, 0, sizeof hash_init); // zero the padding bytes too
+			hash_init = HASH_INIT;
+			const __m128i *s = (const __m128i*) &hash_init;
+			__m128i h0 = _mm_load_si128(s), h1 = _mm_load_si128(s + 1);
+			__m128i *h = (__m128i*) hash_table->hash;
+
+			for (; i < hash_size; ++i, h += 2) {
+				_mm_stream_si128(h, h0);
+				_mm_stream_si128(h + 1, h1);
+			}
+
+		#else // 2 entries per 3 vectors
+
+			alignas(16) Hash hash_init[2] = {HASH_INIT, HASH_INIT};
+
+			__m128i h0, h1, h2, *h = (__m128i*) hash_init;
+			h0 = _mm_load_si128(h);
+			h1 = _mm_load_si128(h + 1);
+			h2 = _mm_load_si128(h + 2);
+			h = (__m128i*) hash_table->hash;
+			for (; i < hash_size - 2; i += 2, h += 3) {
+				_mm_stream_si128(h, h0);
+				_mm_stream_si128(h + 1, h1);
+				_mm_stream_si128(h + 2, h2);
+			}
+
+		#endif
 
 	#endif
 
