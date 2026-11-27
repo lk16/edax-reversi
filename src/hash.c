@@ -32,6 +32,9 @@
 #include <stdio.h>
 #include <string.h>
 
+/** size in bytes of a bucket, ie of the HASH_N_WAY entries read by a probe */
+#define HASH_BUCKET_SIZE (HASH_N_WAY * (ptrdiff_t) sizeof (Hash))
+
 /**
  * @brief Tell if the hashtables are used by a single search thread.
  *
@@ -290,23 +293,42 @@ static void data_new(HashData *data, const HashStore *store)
  * The hash entry may not be in the CPU cache and take long to read, so
  * prefetch it as soon as the hash code is available.
  *
+ * A probe reads the whole HASH_N_WAY ways bucket, ie HASH_BUCKET_SIZE
+ * consecutive bytes starting at an arbitrary entry (the bucket is not aligned
+ * on a bucket boundary). With 24 bytes entries and 4 ways that is 96 bytes
+ * starting at a 24*i offset: 24*i modulo 64 cycles through
+ * {0, 24, 48, 8, 32, 56, 16, 40}, and a 96 bytes span starting at offset o
+ * covers 2 cache lines when o <= 32 and 3 cache lines when o >= 33.
+ * So 3 bucket alignments out of 8 spread the probe over 3 cache lines.
+ * Prefetching only the first and the last way (offsets o and o+72) leaves one
+ * of those 3 lines unfetched - the middle one when o == 56, the last one when
+ * o == 40 or 48. Prefetching the first byte, a middle byte and the last byte
+ * of the bucket covers every line: consecutive prefetch offsets are at most
+ * 64 bytes apart, so no line in between can be skipped.
+ *
  * @param hashtable Hash table to fetch from.
  * @param hashcode Hash code.
 */
 void hash_prefetch(HashTable *hashtable, const uint64_t hashcode) {
-	Hash *hash = hashtable->hash + (hashcode & hashtable->hash_mask);
+	const char *hash = (const char*) (hashtable->hash + (hashcode & hashtable->hash_mask));
+	const char *mid = hash + HASH_BUCKET_SIZE / 2;
+	const char *end = hash + HASH_BUCKET_SIZE - 1;
 	#if defined(__GNUC__)
 		__builtin_prefetch(hash);
-		__builtin_prefetch(hash + HASH_N_WAY - 1);
+		__builtin_prefetch(mid);
+		__builtin_prefetch(end);
 	#elif defined(__SSE2__)
-		_mm_prefetch((char const *) hash, _MM_HINT_T0);
-		_mm_prefetch((char const *)(hash + HASH_N_WAY - 1), _MM_HINT_T0);
+		_mm_prefetch(hash, _MM_HINT_T0);
+		_mm_prefetch(mid, _MM_HINT_T0);
+		_mm_prefetch(end, _MM_HINT_T0);
 	#elif defined(__ARM_ACLE)
 		__pld(hash);
-		__pld(hash + HASH_N_WAY - 1);
+		__pld(mid);
+		__pld(end);
 	#elif defined(_M_ARM64)
 		__prefetch(hash);
-		__prefetch(hash + HASH_N_WAY - 1);
+		__prefetch(mid);
+		__prefetch(end);
 	#endif
 }
 
