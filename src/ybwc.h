@@ -63,6 +63,7 @@ typedef struct Node {
 	bool stop_point;    /**< stop point flag */
 	bool is_helping;    /**< waiting flag */
 	bool is_waiting;	/**< waiting flag */
+	bool is_shared;     /**< node may be shared with a slave task: mutex/condition are live */
 } Node;
 
 /* node function declaration */
