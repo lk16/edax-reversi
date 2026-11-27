@@ -189,6 +189,20 @@
 /** Stop Node splitting (for parallel search) after a few splitting.  */
 #define SPLIT_MAX_SLAVES 3
 
+/** Number of searched nodes between two clock probes in search_check_timeout().
+ *
+ * search_check_timeout() runs at the top of every NWS_midgame()/PVS_midgame()
+ * call; reading the clock there (clock_gettime) costs much more than the rest
+ * of the check. real_clock() only has a 1 ms resolution and the allotted times
+ * it is compared against are expressed in ms (with a 10 ms safety margin in
+ * search_adjust_time()), so probing it once every few hundred microseconds of
+ * search is plenty. 1024 nodes is ~50 us at 20 Mnps and ~200 us at 5 Mnps,
+ * i.e. well below the existing timing granularity (which is already much
+ * coarser than that, since no check at all happens inside an endgame subtree).
+ * Must be > 0.
+ */
+#define TIME_CHECK_NODES 1024
+
 /** Branching factor (to adjust alloted time). */
 #define BRANCHING_FACTOR 2.0
 

@@ -45,6 +45,32 @@
 extern Log search_log;
 
 /**
+ * @brief Lock a node, if it can be shared with a slave task.
+ *
+ * When parallelism is off (single task search), a Node is a purely local
+ * object: no slave task can ever be attached to it, so no mutex is created
+ * for it by node_init() and no locking is needed. Skipping the lock entirely
+ * matters on cpus without cheap atomics (e.g. ARMv8.0, where every
+ * mutex lock/unlock expands to an LDAXR/STLXR loop plus memory barriers).
+ *
+ * @param node Node.
+ */
+static inline void node_lock(Node *node)
+{
+	if (node->is_shared) mtx_lock(&node->mutex);
+}
+
+/**
+ * @brief Unlock a node, if it can be shared with a slave task.
+ *
+ * @param node Node.
+ */
+static inline void node_unlock(Node *node)
+{
+	if (node->is_shared) mtx_unlock(&node->mutex);
+}
+
+/**
  * @brief Initialize a node
  *
  * Initialize the various members of the node structure. The important part of
@@ -68,8 +94,13 @@ void node_init(Node* node, Search *search, const int alpha, const int beta, cons
 	assert(SCORE_MIN <= beta && beta <= SCORE_MAX);
 	assert(alpha < beta);
 
-	mtx_init(&node->mutex, mtx_plain);
-	cnd_init(&node->condition);
+	// A node can only be shared with a slave task when parallelism is on.
+	// Otherwise the mutex & condition variable are left uninitialized & unused.
+	node->is_shared = search->allow_node_splitting;
+	if (node->is_shared) {
+		mtx_init(&node->mutex, mtx_plain);
+		cnd_init(&node->condition);
+	}
 
 	node->alpha = alpha;
 	node->beta = beta;
@@ -95,8 +126,10 @@ void node_init(Node* node, Search *search, const int alpha, const int beta, cons
  */
 void node_free(Node *node)
 {
-	mtx_destroy(&node->mutex);
-	cnd_destroy(&node->condition);
+	if (node->is_shared) {
+		mtx_destroy(&node->mutex);
+		cnd_destroy(&node->condition);
+	}
 }
 
 /**
@@ -117,7 +150,7 @@ static Task* get_helper(Node *parent, Node *node, Move *move)
 	while (parent && task == NULL) {
 		// is parent available ?
 		if (parent->n_slave < SPLIT_MAX_SLAVES && parent->is_waiting && !parent->is_helping) {
-			mtx_lock(&parent->mutex);
+			node_lock(parent);
 			if (parent->n_slave < SPLIT_MAX_SLAVES && parent->is_waiting && !parent->is_helping) {
 				parent->is_helping = true;
 				task = &parent->help;
@@ -125,7 +158,7 @@ static Task* get_helper(Node *parent, Node *node, Move *move)
 				task_set(task, node, move);
 				cnd_broadcast(&parent->condition);
 			}
-			mtx_unlock(&parent->mutex);
+			node_unlock(parent);
 		}
 		// if parent node is not available seek for an helper node from grand-parent node
 		parent = parent->parent;
@@ -198,6 +231,13 @@ bool node_split(Node *node, Move *move)
  */
 void node_wait_slaves(Node* node)
 {
+	// Without parallelism the node has no slave (n_slave == 0) and can never be
+	// a stop point, so the whole body below is a no-op.
+	if (!node->is_shared) {
+		assert(node->n_slave == 0 && node->stop_point == false);
+		return;
+	}
+
 	mtx_lock(&node->mutex);
 	// stop slaves ?
 	if ((node->alpha >= node->beta || search_get_state(node->search) != RUNNING) && node->n_slave) {
@@ -245,7 +285,7 @@ void node_wait_slaves(Node* node)
  */
 void node_update(Node* node, Move *move)
 {
-	mtx_lock(&node->mutex);
+	node_lock(node);
 
 		Search *search = node->search;
 		const int score = move->score;
@@ -267,7 +307,7 @@ void node_update(Node* node, Move *move)
 			}
 		}
 
-	mtx_unlock(&node->mutex);
+	node_unlock(node);
 }
 
 /**
@@ -284,7 +324,7 @@ void node_update(Node* node, Move *move)
 Move* node_first_move(Node *node, MoveList *movelist)
 {
 	Move *move;
-	mtx_lock(&node->mutex);
+	node_lock(node);
 		node->n_moves_todo = movelist->n_moves;
 		node->n_moves_done = 0;
 		node->move = movelist_first(movelist);
@@ -294,7 +334,7 @@ Move* node_first_move(Node *node, MoveList *movelist)
 		} else {
 			move = NULL;
 		}
-	mtx_unlock(&node->mutex);
+	node_unlock(node);
 	return move;
 }
 
@@ -332,9 +372,9 @@ static Move* node_next_move_lockless(Node *node)
 Move* node_next_move(Node *node)
 {
 	Move *move;
-	mtx_lock(&node->mutex);
+	node_lock(node);
 		move = node_next_move_lockless(node);
-	mtx_unlock(&node->mutex);
+	node_unlock(node);
 
 	return move;
 }
@@ -351,6 +391,7 @@ void task_set(Task *task, Node *node, Move *move)
 	task->node = node;
 	task->move = move;
 	search_clone(task->search, node->search);
+	assert(node->is_shared); // only reached when parallelism is on
 	mtx_lock(&node->mutex);
 		node->slave[node->n_slave++] = task->search;
 	mtx_unlock(&node->mutex);
@@ -370,6 +411,8 @@ void task_search(Task *task)
 	Search *search = task->search;
 	Move *move = task->move;
 	int i;
+
+	assert(node->is_shared); // a task only ever runs on a shared node
 
 	search_set_state(search, search_get_state(node->search));
 
