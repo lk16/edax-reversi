@@ -230,6 +230,24 @@ void hash_clear(HashTable *hash_table)
 }
 
 /**
+ * @brief Set the locking mode of a hashtable.
+ *
+ * hash_init() and hash_clear() already derive it from options.n_task, so this
+ * is only useful to keep it exact when the number of threads changes between
+ * two searches that do not clear the table: a pondering search keeps the
+ * hashtable dates and skips hash_clear(). Calling it from
+ * search_set_task_number() closes that window.
+ *
+ * @param hash_table Hash table.
+ * @param n_thread Number of threads that may share the table.
+ */
+void hash_set_lock_mode(HashTable *hash_table, const int n_thread)
+{
+	assert(hash_table != NULL);
+	hash_table->lockless = (hash_table->spin == NULL || n_thread <= 1);
+}
+
+/**
  * @brief Free the hashtable.
  *
  * Free the memory allocated by the hash table entries

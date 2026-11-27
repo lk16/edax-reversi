@@ -117,6 +117,7 @@ void hash_init(HashTable*, const size_t);
 void hash_init_thread_local(HashTable*, const size_t);
 void hash_cleanup(HashTable*);
 void hash_clear(HashTable*);
+void hash_set_lock_mode(HashTable*, const int);
 void hash_free(HashTable*);
 void hash_prefetch(HashTable*, const uint64_t);
 void hash_store(HashTable*, const Board*, const uint64_t, const HashStore*);
