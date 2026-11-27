@@ -824,18 +824,22 @@ static void eval_swap(Eval *eval)
 }
 
 /**
- * @brief Update the features after a player's move.
+ * @brief Compute the features of the position reached by playing a move.
  *
- * @param eval  Evaluation function.
- * @param move  Move.
+ * Split out of eval_update() so that the depth-1 leaf evaluator can run the
+ * same arithmetic without touching eval->ply and eval->player, which it holds
+ * fixed across its whole move loop.
+ *
+ * @param out    Features of the position after the move.
+ * @param in     Features of the position before the move.
+ * @param player Colour to move before the move (0 or 1).
+ * @param move   Move.
  */
-void eval_update(Eval *eval, const Move *move)
+static inline void eval_features_after(Feature *out, const Feature *in, const int player, const Move *move)
 {
-	assert(eval != NULL);
-	assert(eval->feature != NULL);
 	assert(move != NULL);
 	assert(move->flipped);
-	assert(WHITE == eval->player || BLACK == eval->player);
+	assert(WHITE == player || BLACK == player);
 
 	int x = move->x;
 	uint64_t flip = move->flipped;
@@ -843,14 +847,14 @@ void eval_update(Eval *eval, const Move *move)
 // AVX2 version: add 16 features at once
 #if USE_SIMD && defined(__AVX2__)
 
-	__m256i *feature_in = eval->feature[eval->ply].v16;
-	__m256i *feature_out = eval->feature[++eval->ply].v16;
+	const __m256i *feature_in = in->v16;
+	__m256i *feature_out = out->v16;
 
 	__m256i f0 = feature_in[0];
 	__m256i f1 = feature_in[1];
 	__m256i f2 = feature_in[2];
 
-	if (eval->player == 0) {
+	if (player == 0) {
 		f0 = _mm256_sub_epi16(f0, _mm256_slli_epi16(EVAL_FEATURE[x].v16[0], 1));
 		f1 = _mm256_sub_epi16(f1, _mm256_slli_epi16(EVAL_FEATURE[x].v16[1], 1));
 		f2 = _mm256_sub_epi16(f2, _mm256_slli_epi16(EVAL_FEATURE[x].v16[2], 1));
@@ -879,8 +883,8 @@ void eval_update(Eval *eval, const Move *move)
 // SSE version: add 8 features at once
 #elif USE_SIMD && defined(__SSE2__)
 
-	__m128i *feature_in = eval->feature[eval->ply].v8;
-	__m128i *feature_out = eval->feature[++eval->ply].v8;
+	const __m128i *feature_in = in->v8;
+	__m128i *feature_out = out->v8;
 
 	__m128i	f0 = feature_in[0];
 	__m128i	f1 = feature_in[1];
@@ -889,7 +893,7 @@ void eval_update(Eval *eval, const Move *move)
 	__m128i	f4 = feature_in[4];
 	__m128i	f5 = feature_in[5];
 
-	if (eval->player == 0) {
+	if (player == 0) {
 		f0 = _mm_sub_epi16(f0, _mm_slli_epi16(EVAL_FEATURE[x].v8[0], 1));
 		f1 = _mm_sub_epi16(f1, _mm_slli_epi16(EVAL_FEATURE[x].v8[1], 1));
 		f2 = _mm_sub_epi16(f2, _mm_slli_epi16(EVAL_FEATURE[x].v8[2], 1));
@@ -933,8 +937,8 @@ void eval_update(Eval *eval, const Move *move)
 // NEON version: add 8 features at once
 #elif USE_SIMD && defined(__ARM_NEON)
 
-	int16x8_t *feature_in = eval->feature[eval->ply].v8;
-	int16x8_t *feature_out = eval->feature[++eval->ply].v8;
+	const int16x8_t *feature_in = in->v8;
+	int16x8_t *feature_out = out->v8;
 
 	int16x8_t f0 = feature_in[0];
 	int16x8_t f1 = feature_in[1];
@@ -943,7 +947,7 @@ void eval_update(Eval *eval, const Move *move)
 	int16x8_t f4 = feature_in[4];
 	int16x8_t f5 = feature_in[5];
 
-	if (eval->player == 0) {
+	if (player == 0) {
 		f0 = vsubq_s16(f0, vshlq_n_s16(EVAL_FEATURE[x].v8[0], 1));
 		f1 = vsubq_s16(f1, vshlq_n_s16(EVAL_FEATURE[x].v8[1], 1));
 		f2 = vsubq_s16(f2, vshlq_n_s16(EVAL_FEATURE[x].v8[2], 1));
@@ -985,14 +989,14 @@ void eval_update(Eval *eval, const Move *move)
 
 #else // add features that change only
 
-	uint16_t *feature_in = eval->feature[eval->ply].v1;
-	uint16_t *feature_out = eval->feature[++eval->ply].v1;
+	const uint16_t *feature_in = in->v1;
+	uint16_t *feature_out = out->v1;
 	const CoordinateToFeature *s = EVAL_X2F + move->x;
 	int i, j;
 
 	memcpy(feature_out, feature_in, sizeof(Feature));
 
-	if (eval->player == 0) {
+	if (player == 0) {
 
 		for (i = 0; i < s->n_feature; ++i) {
 			j = s->feature[i].i;
@@ -1024,7 +1028,23 @@ void eval_update(Eval *eval, const Move *move)
 	}
 
 #endif
+}
 
+/**
+ * @brief Update the features after a player's move.
+ *
+ * @param eval  Evaluation function.
+ * @param move  Move.
+ */
+void eval_update(Eval *eval, const Move *move)
+{
+	assert(eval != NULL);
+	assert(eval->feature != NULL);
+
+	const Feature *feature_in = eval->feature + eval->ply;
+	Feature *feature_out = eval->feature + (++eval->ply);
+
+	eval_features_after(feature_out, feature_in, eval->player, move);
 	eval_swap(eval);
 }
 
@@ -1052,6 +1072,46 @@ void eval_pass(Eval *eval)
 	assert(eval != NULL);
 
 	eval_swap(eval);
+}
+
+/**
+ * @brief Sum the 47 feature weights of a position.
+ *
+ * The weight bases are parameters rather than being derived from an Eval so
+ * that eval_leaf_score() can keep them in registers across a whole move loop.
+ *
+ * @param w0..w4 Weight bases for one (ply, colour), as laid out by
+ *               WEIGHT_OFFSET.
+ * @param f      The position's 47 feature indices.
+ */
+static inline int eval_sum(const int16_t *w0, const int16_t *w1, const int16_t *w2,
+	const int16_t *w3, const int16_t *w4, const uint16_t *f)
+{
+	_Static_assert(EVAL_N_FEATURE == 47, "Update eval_sum when features change");
+
+	return w0[f[ 0]] + w0[f[ 1]] + w0[f[ 2]] + w0[f[ 3]]
+	     + w1[f[ 4]] + w1[f[ 5]] + w1[f[ 6]] + w1[f[ 7]]
+	     + w2[f[ 8]] + w2[f[ 9]] + w2[f[10]] + w2[f[11]]
+	     + w3[f[12]] + w3[f[13]] + w3[f[14]] + w3[f[15]]
+	     + w4[f[16]] + w4[f[17]] + w4[f[18]] + w4[f[19]]
+	     + w4[f[20]] + w4[f[21]] + w4[f[22]] + w4[f[23]]
+	     + w4[f[24]] + w4[f[25]] + w4[f[26]] + w4[f[27]]
+	     + w4[f[28]] + w4[f[29]]
+	     + w4[f[30]] + w4[f[31]] + w4[f[32]] + w4[f[33]]
+	     + w4[f[34]] + w4[f[35]] + w4[f[36]] + w4[f[37]]
+	     + w4[f[38]] + w4[f[39]] + w4[f[40]] + w4[f[41]]
+	     + w4[f[42]] + w4[f[43]] + w4[f[44]] + w4[f[45]]
+	     + w4[f[46]];
+}
+
+/**
+ * @brief Turn a raw weight sum into a score, rounding to nearest.
+ */
+static inline int eval_scale(int sum)
+{
+	if (sum > 0) sum += 64; else if (sum < 0) sum -= 64;
+
+	return sum / 128;
 }
 
 /**
@@ -1107,34 +1167,57 @@ int eval_accumulate(const Eval *eval) {
 	sum = _mm_cvtsi128_si32(s2) + _mm_extract_epi32(s2, 1);
 
 #else
-	_Static_assert(EVAL_N_FEATURE == 47, "Update eval_accumulate when features change");
-
 	const uint32_t *o = WEIGHT_OFFSET;
 	const int16_t *w0 = EVAL_WEIGHT[eval->ply][eval->player];
-	const int16_t *w1 = w0 + o[1], *w2 = w0 + o[2], *w3 = w0 + o[3], *w4 = w0 + o[4];
-	const uint16_t *f = eval->feature[eval->ply].v1;
-	int sum;
-
-	sum = w0[f[ 0]] + w0[f[ 1]] + w0[f[ 2]] + w0[f[ 3]]
-	    + w1[f[ 4]] + w1[f[ 5]] + w1[f[ 6]] + w1[f[ 7]]
-	    + w2[f[ 8]] + w2[f[ 9]] + w2[f[10]] + w2[f[11]]
-	    + w3[f[12]] + w3[f[13]] + w3[f[14]] + w3[f[15]]
-	    + w4[f[16]] + w4[f[17]] + w4[f[18]] + w4[f[19]]
-	    + w4[f[20]] + w4[f[21]] + w4[f[22]] + w4[f[23]]
-	    + w4[f[24]] + w4[f[25]] + w4[f[26]] + w4[f[27]]
-	    + w4[f[28]] + w4[f[29]]
-	    + w4[f[30]] + w4[f[31]] + w4[f[32]] + w4[f[33]]
-	    + w4[f[34]] + w4[f[35]] + w4[f[36]] + w4[f[37]]
-	    + w4[f[38]] + w4[f[39]] + w4[f[40]] + w4[f[41]]
-	    + w4[f[42]] + w4[f[43]] + w4[f[44]] + w4[f[45]]
-	    + w4[f[46]];
-
+	int sum = eval_sum(w0, w0 + o[1], w0 + o[2], w0 + o[3], w0 + o[4],
+		eval->feature[eval->ply].v1);
 #endif
 
-	if (sum > 0) sum += 64; else if (sum < 0) sum -= 64;
-	sum /= 128;
+	return eval_scale(sum);
+}
 
-	return sum;
+/**
+ * @brief Hoist the loop-invariant part of a depth-1 leaf evaluation.
+ *
+ * Every child of a depth-1 node is evaluated at the same ply and for the same
+ * colour, so EVAL_WEIGHT[ply][player] and the five weight bases derived from
+ * it only have to be computed once per node instead of once per move.
+ *
+ * @param eval Evaluation function, positioned on the node itself.
+ * @param leaf Receives the invariants.
+ */
+void eval_leaf_begin(const Eval *eval, EvalLeaf *leaf)
+{
+	const uint32_t *o = WEIGHT_OFFSET;
+	const int16_t *w0 = EVAL_WEIGHT[eval->ply + 1][eval->player ^ 1];
+
+	leaf->w0 = w0;
+	leaf->w1 = w0 + o[1];
+	leaf->w2 = w0 + o[2];
+	leaf->w3 = w0 + o[3];
+	leaf->w4 = w0 + o[4];
+	leaf->in = eval->feature + eval->ply;
+	leaf->out = eval->feature + eval->ply + 1;
+	leaf->player = eval->player;
+}
+
+/**
+ * @brief Evaluate the position reached by a move, from the mover's opponent's
+ * point of view.
+ *
+ * Equivalent to eval_update(); eval_accumulate(); eval_restore(), down to the
+ * last bit, but without storing eval->ply / eval->player and re-reading them
+ * (and the weight base pointers they index) once per move.
+ *
+ * @param leaf Invariants from eval_leaf_begin().
+ * @param move Move to play.
+ */
+int eval_leaf_score(const EvalLeaf *leaf, const Move *move)
+{
+	eval_features_after(leaf->out, leaf->in, leaf->player, move);
+
+	return eval_scale(eval_sum(leaf->w0, leaf->w1, leaf->w2, leaf->w3, leaf->w4,
+		leaf->out->v1));
 }
 
 

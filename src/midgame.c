@@ -56,6 +56,7 @@ int search_eval_1(Search *search, const int alpha, int beta)
 	const Board *board = &search->board;
 	const uint64_t moves = board_get_moves(board);
 	Eval *eval = &search->eval;
+	EvalLeaf leaf;
 	Move move;
 	int x, score, bestscore;
 
@@ -66,14 +67,13 @@ int search_eval_1(Search *search, const int alpha, int beta)
 	if (moves) {
 		bestscore = -SCORE_INF;
 		if (beta >= EVAL_MAX) beta = EVAL_MAX;
+		eval_leaf_begin(eval, &leaf);
 		foreach_empty (x, search->empties) {
 			if (moves & x_to_bit(x)) {
 				board_get_move(board, x, &move);
 				if (move_wipeout(&move, board)) return SCORE_MAX;
-				eval_update(eval, &move);
 				SEARCH_UPDATE_EVAL_NODES(search->n_nodes);
-					score = -eval_accumulate(eval);
-				eval_restore(eval);
+					score = -eval_leaf_score(&leaf, &move);
 
 				if (score > bestscore) {
 					bestscore = score;
