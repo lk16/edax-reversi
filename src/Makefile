@@ -59,6 +59,10 @@ ifeq ($(CC),clang)
 
 	CFLAGS += -march=$(ARCH)
 
+	ifneq ($(TUNE),)
+		CFLAGS += -mtune=$(TUNE)
+	endif
+
 	ifeq ($(OS),osx)
 		CFLAGS += -mdynamic-no-pic
 	endif
@@ -115,6 +119,10 @@ ifeq ($(CC),gcc)
 
 	CFLAGS += -march=$(ARCH)
 
+	ifneq ($(TUNE),)
+		CFLAGS += -mtune=$(TUNE)
+	endif
+
 	ifeq ($(OS),osx)
 		CFLAGS += -mdynamic-no-pic
 	endif
@@ -125,19 +133,25 @@ ifeq ($(CC),gcc)
 endif
 
 #EXE & LIBS
+# A -mtune= choice does not change the ISA, only the scheduling model, so two
+# TUNE values give two different binaries for the same ARCH. Suffix the name
+# with it so per-cluster builds (e.g. big.LITTLE) do not overwrite each other.
+# TUNE empty => name is exactly as it has always been.
+ARCHNAME = $(ARCH)$(if $(TUNE),-$(TUNE))
+
 ifeq ($(OS),linux)
-	EXE = lEdax-$(ARCH)
+	EXE = lEdax-$(ARCHNAME)
  	LIBS += -lrt
 endif
 ifeq ($(OS),android)
-	EXE = aEdax-$(ARCH)
+	EXE = aEdax-$(ARCHNAME)
 endif
 ifeq ($(OS),windows)
-	EXE = wEdax-$(ARCH).exe
+	EXE = wEdax-$(ARCHNAME).exe
 	LIBS += -lws2_32
 endif
 ifeq ($(OS),osx)
-	EXE = mEdax-$(ARCH)
+	EXE = mEdax-$(ARCHNAME)
 endif
 
 #SRC
@@ -150,7 +164,7 @@ help:
 	@echo ""
 	@echo "To compile Edax:"
 	@echo ""
-	@echo "[CC=compiler] make target [ARCH=cpu] [OS=os]"
+	@echo "[CC=compiler] make target [ARCH=cpu] [TUNE=core] [OS=os] [DFLAGS=-Dopt]"
 	@echo ""
 	@echo "Targets:"
 	@echo "   build      Build optimized version"
@@ -159,15 +173,35 @@ help:
 	@echo "   clean      Clean up."
 	@echo "   help*      Print this message"
 	@echo ""
+	@echo "   rk3399          ARM build for Rockchip RK3399 (Radxa Rock 4),"
+	@echo "                   recommended: armv8-a + hardware CRC32, generic tuning"
+	@echo "   rk3399-a72      ... same ISA, scheduled for the Cortex-A72 big cores"
+	@echo "   rk3399-a53      ... same ISA, scheduled for the Cortex-A53 LITTLE cores"
+	@echo "   rk3399-all      Build all three of the above"
+	@echo ""
 	@echo "Archs:"
 	@echo " x86-64-v4       x64 with sse2, avx, sse4 & popcount & avx2 & avx512 support"
 	@echo " x86-64-v3       x64 with sse2, avx, sse4 & popcount & avx2 support"
 	@echo " x86-64-v2       with sse2, avx, sse4 & popcount support"
 	@echo " x86-64          x64 with sse2 support"
 	@echo " armv8-a         ARM v8-a"
+	@echo " armv8-a+crc     ARM v8-a plus the optional ARMv8.0 CRC32 extension."
+	@echo "                 Replaces the 4 KB software CRC32C table in board hashing"
+	@echo "                 with 2 crc32cx instructions. Cortex-A53/A55/A57/A72/A73"
+	@echo "                 and every later core implement it; check for 'crc32' in"
+	@echo "                 /proc/cpuinfo before using it."
 	@echo " armv8.?-a       ARM v8.?.a with ? = 1, 2, 3, 4, 5, 6, 7 or 8"
 	@echo " armv9-a         ARM v9-a"
 	@echo " native          Your cpu"
+	@echo ""
+	@echo "Tune (optional, ARM; scheduling model only, never the ISA):"
+	@echo " cortex-a53      schedule for the in-order Cortex-A53"
+	@echo " cortex-a72      schedule for the out-of-order Cortex-A72"
+	@echo "                 Prefer ARCH=<baseline> TUNE=<core> over -mcpu=<core>:"
+	@echo "                 clang's -mcpu=cortex-a53/a72 also asserts the optional"
+	@echo "                 AES/SHA2 crypto extensions, which edax never uses."
+	@echo "                 clang rejects gcc's big.LITTLE 'cortex-a72.cortex-a53'."
+	@echo "                 The binary name gains a -<TUNE> suffix when TUNE is set."
 	@echo ""
 	@echo "Oses:"
 	@echo "   linux*"
@@ -214,6 +248,24 @@ debug:
 
 android:
 	$(MAKE) build ARCH=armv8 OS=android CC='arm-linux-androideabi-gcc'
+
+# Rockchip RK3399 (Radxa Rock 4B/4C/4C+): 2x Cortex-A72 + 4x Cortex-A53.
+# Both clusters are ARMv8.0-A, so there is no ARMv8.1+ baseline to raise:
+# no LSE, no dotprod, no SVE. Do NOT add +lse here -- clang accepts
+# -march=armv8-a+crc+lse silently and then emits swpa/ldaddal, which SIGILL
+# on this chip. The one optional ARMv8.0 extension both clusters do have and
+# that edax actually uses is CRC32, hence armv8-a+crc.
+# See docs/arm-tuning.md for what to measure and in what order.
+rk3399:
+	$(MAKE) build ARCH=armv8-a+crc OS=$(OS)
+
+rk3399-a72:
+	$(MAKE) build ARCH=armv8-a+crc TUNE=cortex-a72 OS=$(OS)
+
+rk3399-a53:
+	$(MAKE) build ARCH=armv8-a+crc TUNE=cortex-a53 OS=$(OS)
+
+rk3399-all: rk3399 rk3399-a72 rk3399-a53
 
 clean:
 	rm -f pgopti* *.dyn *.gc* *~ *.o *.prof* $(BIN)/*.profraw
