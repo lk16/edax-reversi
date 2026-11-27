@@ -124,6 +124,7 @@ typedef struct Search {
 
 	int64_t n_nodes;                              /**< node counter */
 	int64_t child_nodes;                          /**< node counter */
+	int64_t time_check_nodes;                     /**< node count at the last clock probe (search_check_timeout rate limiter) */
 
 } Search;
 

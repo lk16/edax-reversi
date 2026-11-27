@@ -288,6 +288,7 @@ void search_init(Search *search)
 
 	search->n_nodes = 0;
 	search->child_nodes = 0;
+	search->time_check_nodes = 0;
 
 
 	/* observers */
@@ -413,6 +414,7 @@ void search_clone(Search *search, Search *master)
 	search->result = master->result;
 	search->n_nodes = 0;
 	search->child_nodes = 0;
+	search->time_check_nodes = 0;
 	search->stability_bound = master->stability_bound;
 	spinlock_lock(&master->spin);
 	assert(master->n_child < MAX_THREADS);
@@ -655,6 +657,27 @@ void search_check_timeout(Search *search)
 	Search *master = search->master;
 
 	assert(master->master == master);
+
+	// Rate limit the clock probe. This function is called at the top of every
+	// NWS_midgame()/PVS_midgame() call, and search_time() -> real_clock() ->
+	// clock_gettime() dominates its cost (reading the counter register is
+	// expensive on e.g. a Cortex-A53). Probing the clock once every
+	// TIME_CHECK_NODES searched nodes keeps the overshoot far below the 1 ms
+	// resolution of real_clock(); see TIME_CHECK_NODES in settings.h.
+	// Nothing else is skipped: callers test search_get_state(search) on every
+	// node anyway, and search_stop_all() propagates the stop state down to
+	// every child search by itself.
+	// The unsigned difference makes the test self-correcting: should
+	// time_check_nodes ever be stale (node counters are reset between
+	// searches), the difference underflows to a huge value and the clock is
+	// probed at once.
+	// In "nps" mode search_clock() is derived from the node count and costs
+	// nothing, so it is left unthrottled.
+	{
+		const int64_t n = search->n_nodes + search->child_nodes;
+		if ((uint64_t) (n - search->time_check_nodes) < TIME_CHECK_NODES && options.nps <= 0.0) return;
+		search->time_check_nodes = n;
+	}
 
 	if (search_get_state(master) != STOP_TIMEOUT) {
 
