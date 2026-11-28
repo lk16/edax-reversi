@@ -106,7 +106,7 @@ void node_init(Node* node, Search *search, const int alpha, const int beta, cons
 	node->move = NULL;
 	node->bestmove = NOMOVE;
 	node->bestscore = -SCORE_INF;
-	node->n_moves_todo = n_moves;
+	node->n_moves_total = n_moves;
 	node->n_moves_done = 0;
 	node->parent = parent;
 	node->search = search;
@@ -199,7 +199,7 @@ bool node_split(Node *node, Move *move)
 	 && node->depth >= SPLIT_MIN_DEPTH // split if we are deep enough
 	 && node->n_moves_done // do not split first move (ybwc main principle).
 	 && node->n_slave < SPLIT_MAX_SLAVES // do not split too much at the same point.
-	 && node->n_moves_todo >=  SPLIT_MIN_MOVES_TODO) {  // do not split the last move(s), to diminish waiting time
+	 && node->n_moves_total - node->n_moves_done >= SPLIT_MIN_MOVES_TODO) {  // do not split the last move(s), to diminish waiting time
 		YBWC_STATS(atomic_fetch_add(&statistics.n_split_try, 1);)
 
 		if ((task = get_helper(node->parent, node, move)) != NULL) {
@@ -326,7 +326,7 @@ Move* node_first_move(Node *node, MoveList *movelist)
 {
 	Move *move;
 	node_lock(node);
-		node->n_moves_todo = movelist->n_moves;
+		node->n_moves_total = movelist->n_moves;
 		node->n_moves_done = 0;
 		node->move = movelist_first(movelist);
 		if (node->move && search_get_state(node->search) == RUNNING) {
@@ -353,7 +353,7 @@ static Move* node_next_move_lockless(Node *node)
 {
 	Move *move;
 	if (node->move && node->alpha < node->beta && search_get_state(node->search) == RUNNING) {
-		++node->n_moves_done; --node->n_moves_todo;
+		++node->n_moves_done;
 		move = node->move = move_next(node->move);
 	} else {
 		move = NULL;

@@ -58,8 +58,8 @@ typedef struct Node {
 	int beta;           /**< beta upper bound (is constant after initialisation) */
 	int n_slave;	    /**< number of slaves splitted flag */
 	int depth;          /**< depth */
-	int n_moves_done;   /**< search done */
-	int n_moves_todo;   /**< search todo */
+	int n_moves_done;   /**< moves searched so far */
+	int n_moves_total;  /**< moves to search in total; "todo" is total - done */
 	bool stop_point;    /**< stop point flag */
 	bool is_helping;    /**< waiting flag */
 	bool is_waiting;	/**< waiting flag */
