@@ -22,3 +22,6 @@ bcnttest.*
 .box/repos.json
 bench/sampler.so
 .a64shim/
+bench/*.so
+*.profdata
+*.profraw

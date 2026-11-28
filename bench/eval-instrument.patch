@@ -1,0 +1,314 @@
+--- src0/eval.c	2026-11-27 21:39:21.935320993 +0100
++++ src-mem2/eval.c	2026-11-28 11:44:35.275270061 +0100
+@@ -21,6 +21,158 @@
+ #include <string.h>
+ #include <time.h>
+ 
++/* ======================= MEASUREMENT INSTRUMENT =======================
++ * NOT FOR COMMIT.  All off unless the matching environment variable is set,
++ * so the binary is byte-identical between a real run and an instrument run.
++ *
++ *   EDAX_ALIAS_KB=<n>      back the 55 MB weight table with only <n> KB of
++ *                          physical memory, by mapping one memfd window over
++ *                          and over.  Addresses, indices and instructions are
++ *                          unchanged; only the footprint shrinks, so eval_sum
++ *                          runs with its table in L1 (4), L2 (256) or L3
++ *                          (8192).  Weight VALUES become garbage, so the
++ *                          search tree is wrong: only per-call costs are
++ *                          comparable between settings, never total times.
++ *   EDAX_TIME_EVAL=1       sample three costs and print robust statistics:
++ *                            - eval_sum, rdtscp-serialised single call
++ *                            - eval_features_after, likewise
++ *                            - a block of 1024 consecutive leaf evaluations,
++ *                              timed with CLOCK_THREAD_CPUTIME_ID, i.e. the
++ *                              real overlapped cost of everything the depth-1
++ *                              loop does per move.
++ *                          Medians, not means: on a loaded host the mean is
++ *                          dominated by descheduling, and CPU-time blocks
++ *                          exclude time spent off-core.
++ *   EDAX_STOP_CALLS=<n>    report and _exit after n leaf evaluations, so that
++ *                          a run with garbage weights (whose tree explodes)
++ *                          still costs a fixed amount of work.
++ *   EDAX_CAPTURE=<path>    dump windows of real (ply|colour, 48 feature
++ *                          indices) records for bench/evalsim and
++ *                          bench/evalbench.
++ *   EDAX_DUMP_WEIGHTS=<path>  dump the raw weight table once.
++ * ===================================================================== */
++#include <sys/mman.h>
++#include <x86intrin.h>
++#include <unistd.h>
++
++#define EV_MAX_SAMPLES (1u << 20)
++static uint64_t ev_calls, ev_begin, ev_stop;
++static uint32_t *ev_s_sum, *ev_s_fea, *ev_s_blk, *ev_s_clk, *ev_s_l1, *ev_s_rw;
++static uint32_t ev_n_sum, ev_n_fea, ev_n_blk, ev_n_clk, ev_n_l1, ev_n_rw;
++static uint16_t ev_scratch_f[64] __attribute__((aligned(64)));
++static uint32_t *ev_s_pair; static uint32_t ev_n_pair;
++static int16_t *ev_dummy_w;          /* 4 KB, always L1 resident */
++static uint16_t ev_dummy_f[64] __attribute__((aligned(64)));
++static uint64_t ev_blk_t0;
++static double ev_tsc_hz, ev_ovh;
++static int ev_timing;
++static FILE *ev_cap;
++static uint64_t ev_cap_n;
++
++static uint64_t ev_cpu_ns(void)
++{
++	struct timespec t;
++	clock_gettime(CLOCK_THREAD_CPUTIME_ID, &t);
++	return (uint64_t) t.tv_sec * 1000000000u + t.tv_nsec;
++}
++
++static void ev_calibrate(void)
++{
++	struct timespec t0, t1;
++	uint64_t c0, c1, i, best = ~0ull;
++	unsigned aux;
++
++	clock_gettime(CLOCK_MONOTONIC, &t0);
++	c0 = __rdtscp(&aux);
++	do { clock_gettime(CLOCK_MONOTONIC, &t1); }
++	while ((t1.tv_sec - t0.tv_sec) * 1e9 + (t1.tv_nsec - t0.tv_nsec) < 5e7);
++	c1 = __rdtscp(&aux);
++	ev_tsc_hz = (c1 - c0) / (((t1.tv_sec - t0.tv_sec) * 1e9 + (t1.tv_nsec - t0.tv_nsec)) / 1e9);
++
++	for (i = 0; i < 200000; ++i) {     /* minimum, not mean: see above */
++		c0 = __rdtscp(&aux);
++		c1 = __rdtscp(&aux);
++		if (c1 - c0 < best) best = c1 - c0;
++	}
++	ev_ovh = (double) best;
++	ev_s_sum = malloc(EV_MAX_SAMPLES * 4);
++	ev_s_fea = malloc(EV_MAX_SAMPLES * 4);
++	ev_s_blk = malloc(EV_MAX_SAMPLES * 4);
++	ev_s_clk = malloc(EV_MAX_SAMPLES * 4);
++	ev_s_l1 = malloc(EV_MAX_SAMPLES * 4);
++	ev_s_rw = malloc(EV_MAX_SAMPLES * 4);
++	ev_s_pair = malloc(EV_MAX_SAMPLES * 4);
++	ev_dummy_w = malloc(4096);
++	for (i = 0; i < 2048; ++i) ev_dummy_w[i] = (int16_t) (i * 7);
++	for (i = 0; i < 64; ++i) ev_dummy_f[i] = (uint16_t) (i * 31 % 2000);
++}
++
++static int ev_cmp(const void *a, const void *b)
++{
++	uint32_t x = *(const uint32_t *) a, y = *(const uint32_t *) b;
++	return x < y ? -1 : x > y;
++}
++
++static void ev_quant(const char *name, uint32_t *v, uint32_t n, double scale,
++	const char *unit, double sub)
++{
++	if (!n) return;
++	qsort(v, n, 4, ev_cmp);
++	fprintf(stderr, "%-22s n=%7u  min %8.2f  p25 %8.2f  median %8.2f  p75 %8.2f %s\n",
++		name, n, (v[0] - sub) * scale, (v[n / 4] - sub) * scale,
++		(v[n / 2] - sub) * scale, (v[3 * n / 4] - sub) * scale, unit);
++}
++
++static void ev_report(void)
++{
++	const char *a = getenv("EDAX_ALIAS_KB");
++	if (!ev_timing) {
++		if (ev_cap) fprintf(stderr, "captured %llu records\n", (unsigned long long) ev_cap_n);
++		return;
++	}
++	fprintf(stderr, "\n== eval instrument (alias=%s KB) ==\n", a ? a : "off(55MB)");
++	fprintf(stderr, "tsc %.4f GHz   rdtscp pair overhead (min) %.0f tsc\n",
++		ev_tsc_hz / 1e9, ev_ovh);
++	fprintf(stderr, "leaf evals %llu   depth-1 nodes %llu   %.3f evals/node\n",
++		(unsigned long long) ev_calls, (unsigned long long) ev_begin,
++		(double) ev_calls / (ev_begin ? ev_begin : 1));
++	ev_quant("eval_sum serialised", ev_s_sum, ev_n_sum, 1e9 / ev_tsc_hz, "ns", ev_ovh);
++	ev_quant("features_after seri.", ev_s_fea, ev_n_fea, 1e9 / ev_tsc_hz, "ns", ev_ovh);
++	ev_quant("leaf eval, cpu-time", ev_s_blk, ev_n_blk, 1.0 / 1024, "ns/eval", 0);
++	/* 10k dependent 1-cycle adds: tsc per core clock, i.e. the frequency the
++	 * core actually achieves while this search is running */
++	ev_quant("10k dep adds", ev_s_clk, ev_n_clk, 1.0 / 10000, "tsc/clk", 0);
++	/* 16 eval_sum calls on a 4 KB table and fixed indices: same instruction
++	 * stream, everything L1 resident, measured in situ at the real frequency.
++	 * This is eval_sum's issue-limited floor on this machine. */
++	ev_quant("32x eval_sum in L1", ev_s_l1, ev_n_l1, 1e9 / ev_tsc_hz / 32, "ns/call", 0);
++	/* the same 16-call probe but with the real weight bases and the real
++	 * feature indices (copied to scratch so the search is not disturbed):
++	 * same instruction stream, same 47 L1-warm lines, but spread over 442 KB
++	 * and ~40 pages instead of 4 KB and one page.  real-minus-dummy is the
++	 * line-spread and dTLB cost that a smaller table would remove. */
++	ev_quant("32x eval_sum real(warm)", ev_s_rw, ev_n_rw, 1e9 / ev_tsc_hz / 32, "ns/call", 0);
++	ev_quant("paired real-minus-L1", ev_s_pair, ev_n_pair, 1e9 / ev_tsc_hz / 32, "ns/call", 0);
++}
++
++static int16_t *ev_alias_alloc(size_t bytes, size_t win)
++{
++	char *base;
++	size_t off, len = (bytes + win - 1) / win * win;
++	int fd = memfd_create("evalw", 0);
++
++	if (fd < 0 || ftruncate(fd, win) != 0) return NULL;
++	base = mmap(NULL, len, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
++	if (base == MAP_FAILED) return NULL;
++	for (off = 0; off < len; off += win)
++		if (mmap(base + off, win, PROT_READ | PROT_WRITE,
++			 MAP_SHARED | MAP_FIXED, fd, 0) == MAP_FAILED) return NULL;
++	fprintf(stderr, "[instrument] weight table aliased to %zu KB of physical memory\n", win / 1024);
++	return (int16_t *) base;
++}
++/* ==================== END MEASUREMENT INSTRUMENT ==================== */
++
++
+ /** coordinate to feature conversion */
+ typedef struct CoordinateToFeature {
+ 	int n_feature;
+@@ -613,8 +765,15 @@
+ 	EVAL_C10 = unpack(10, 59049, sym_C10);     // 10 squares (angle + X) : 59049 -> 29889
+ 
+ 	// allocation
+-	int16_t *eval_weight = (int16_t*) malloc(2 * EVAL_N_PLY * (EVAL_N_WEIGHT + 2) * sizeof (int16_t));
++	size_t ev_bytes = 2 * EVAL_N_PLY * (EVAL_N_WEIGHT + 2) * sizeof (int16_t);
++	const char *ev_env = getenv("EDAX_ALIAS_KB");
++	int16_t *eval_weight = NULL;
++	if (ev_env) eval_weight = ev_alias_alloc(ev_bytes, (size_t) atoi(ev_env) * 1024);
++	if (eval_weight == NULL) eval_weight = (int16_t*) malloc(ev_bytes);
+ 	if (eval_weight == NULL) fatal_error("Cannot allocate evaluation weights.\n");
++	if (getenv("EDAX_TIME_EVAL")) { ev_timing = 1; ev_calibrate(); atexit(ev_report); }
++	if (getenv("EDAX_STOP_CALLS")) ev_stop = strtoull(getenv("EDAX_STOP_CALLS"), NULL, 10);
++	if (getenv("EDAX_CAPTURE")) { ev_cap = fopen(getenv("EDAX_CAPTURE"), "wb"); atexit(ev_report); }
+ 	EVAL_WEIGHT[0][0] = eval_weight + 1;
+ 	EVAL_WEIGHT[0][1] = eval_weight + 1 + EVAL_N_WEIGHT + 1;
+ 	for (ply = 1; ply < EVAL_N_PLY; ply++) {
+@@ -744,6 +903,11 @@
+ 	free_pack(EVAL_S5);
+ 	free_pack(EVAL_S4);
+ 
++	if (getenv("EDAX_DUMP_WEIGHTS")) {
++		FILE *wf = fopen(getenv("EDAX_DUMP_WEIGHTS"), "wb");
++		fwrite(eval_weight, 1, ev_bytes, wf); fclose(wf);
++		fprintf(stderr, "[instrument] dumped %zu bytes of weights\n", ev_bytes);
++	}
+ 	info("[Evaluation function weights version %u.%u.%u loaded, date: ", version, release, build);
+ 	if (options.info) {
+ 		date_print((time_t) date, stderr);
+@@ -1196,6 +1360,7 @@
+ 	leaf->w2 = w0 + o[2];
+ 	leaf->w3 = w0 + o[3];
+ 	leaf->w4 = w0 + o[4];
++	++ev_begin;
+ 	leaf->in = eval->feature + eval->ply;
+ 	leaf->out = eval->feature + eval->ply + 1;
+ 	leaf->player = eval->player;
+@@ -1212,8 +1377,115 @@
+  * @param leaf Invariants from eval_leaf_begin().
+  * @param move Move to play.
+  */
++__attribute__((noinline)) static int ev_sum_ni(const EvalLeaf *leaf)
++{
++	return eval_sum(leaf->w0, leaf->w1, leaf->w2, leaf->w3, leaf->w4, leaf->out->v1);
++}
++
++__attribute__((noinline)) static void ev_fea_ni(const EvalLeaf *leaf, const Move *move)
++{
++	eval_features_after(leaf->out, leaf->in, leaf->player, move);
++}
++
+ int eval_leaf_score(const EvalLeaf *leaf, const Move *move)
+ {
++	if (__builtin_expect(ev_timing | (ev_cap != NULL), 0)) {
++		unsigned aux;
++		uint64_t t0, t1;
++		uint32_t phase = ++ev_calls & 4095u;
++		int s;
++
++		if (ev_cap && (ev_calls / 20000) % 300 == 0) {
++			uint16_t rec[49];
++			rec[0] = (uint16_t) ((leaf->w0 - EVAL_WEIGHT[0][0]) / (EVAL_N_WEIGHT + 1));
++			eval_features_after(leaf->out, leaf->in, leaf->player, move);
++			memcpy(rec + 1, leaf->out->v1, 48 * sizeof (uint16_t));
++			fwrite(rec, sizeof rec, 1, ev_cap);
++			++ev_cap_n;
++			return eval_scale(eval_sum(leaf->w0, leaf->w1, leaf->w2, leaf->w3,
++				leaf->w4, leaf->out->v1));
++		}
++		if (ev_timing) {
++			/* a block of 1024 consecutive leaf evaluations, in CPU time */
++			if (phase == 1) ev_blk_t0 = ev_cpu_ns();
++			else if (phase == 1025 && ev_n_blk < EV_MAX_SAMPLES)
++				ev_s_blk[ev_n_blk++] = (uint32_t) (ev_cpu_ns() - ev_blk_t0);
++			if (ev_stop && ev_calls >= ev_stop) { ev_report(); _exit(0); }
++
++			if (phase == 3500 && (ev_calls >> 12) % 256 == 0 && ev_n_clk < EV_MAX_SAMPLES) {
++				uint64_t x = 1, j;
++				t0 = __rdtscp(&aux);
++				for (j = 0; j < 10000; ++j) __asm__ volatile("addq $1, %0" : "+r"(x));
++				t1 = __rdtscp(&aux);
++				ev_s_clk[ev_n_clk++] = (uint32_t) (t1 - t0);
++			}
++			/* Paired probe, both halves measured microseconds apart on the
++			 * same machine state: 16 eval_sum calls with the real weight
++			 * bases and real indices, against 16 with identical code and a
++			 * 4 KB table.  Both are L1-warm, so the difference is exactly
++			 * what the 442 KB-per-ply layout costs in line spread and
++			 * address translation.  A->B then B->A to cancel ordering. */
++			if (phase == 3600 && (ev_calls >> 12) % 16 == 0 && ev_n_l1 < EV_MAX_SAMPLES) {
++				EvalLeaf dr = *leaf, dd = *leaf;
++				uint64_t ta = 0, tb = 0;
++				int j, k, a = 0;
++
++				eval_features_after(leaf->out, leaf->in, leaf->player, move);
++				memcpy(ev_scratch_f, leaf->out->v1, 96);
++				dr.out = (union Feature *) ev_scratch_f;
++				dd.out = (union Feature *) ev_dummy_f;
++				dd.w0 = dd.w1 = dd.w2 = dd.w3 = dd.w4 = ev_dummy_w;
++				for (j = 0; j < 8; ++j) {
++					a += ev_sum_ni(&dr); ev_scratch_f[1] = (uint16_t) (a & 1023);
++					a += ev_sum_ni(&dd); ev_dummy_f[1] = (uint16_t) (a & 1023);
++				}
++				for (k = 0; k < 2; ++k) {
++					if (k == 0) {
++						t0 = __rdtscp(&aux);
++						for (j = 0; j < 16; ++j) { a += ev_sum_ni(&dd); ev_dummy_f[1] = (uint16_t) (a & 1023); }
++						t1 = __rdtscp(&aux);
++						ta += t1 - t0;
++						t0 = __rdtscp(&aux);
++						for (j = 0; j < 16; ++j) { a += ev_sum_ni(&dr); ev_scratch_f[1] = (uint16_t) (a & 1023); }
++						t1 = __rdtscp(&aux);
++						tb += t1 - t0;
++					} else {
++						t0 = __rdtscp(&aux);
++						for (j = 0; j < 16; ++j) { a += ev_sum_ni(&dr); ev_scratch_f[1] = (uint16_t) (a & 1023); }
++						t1 = __rdtscp(&aux);
++						tb += t1 - t0;
++						t0 = __rdtscp(&aux);
++						for (j = 0; j < 16; ++j) { a += ev_sum_ni(&dd); ev_dummy_f[1] = (uint16_t) (a & 1023); }
++						t1 = __rdtscp(&aux);
++						ta += t1 - t0;
++					}
++				}
++				ev_s_l1[ev_n_l1++] = (uint32_t) ta;
++				ev_s_rw[ev_n_rw++] = (uint32_t) tb;
++				if (ev_n_pair < EV_MAX_SAMPLES)
++					ev_s_pair[ev_n_pair++] = (uint32_t) (tb > ta ? tb - ta : 0);
++				return eval_scale(eval_sum(leaf->w0, leaf->w1, leaf->w2, leaf->w3,
++					leaf->w4, leaf->out->v1));
++			}
++			if (phase == 2048) {
++				eval_features_after(leaf->out, leaf->in, leaf->player, move);
++				t0 = __rdtscp(&aux);
++				s = ev_sum_ni(leaf);
++				t1 = __rdtscp(&aux);
++				if (ev_n_sum < EV_MAX_SAMPLES) ev_s_sum[ev_n_sum++] = (uint32_t) (t1 - t0);
++				return eval_scale(s);
++			}
++			if (phase == 3072) {
++				t0 = __rdtscp(&aux);
++				ev_fea_ni(leaf, move);
++				t1 = __rdtscp(&aux);
++				if (ev_n_fea < EV_MAX_SAMPLES) ev_s_fea[ev_n_fea++] = (uint32_t) (t1 - t0);
++				return eval_scale(eval_sum(leaf->w0, leaf->w1, leaf->w2, leaf->w3,
++					leaf->w4, leaf->out->v1));
++			}
++		}
++	}
++
+ 	eval_features_after(leaf->out, leaf->in, leaf->player, move);
+ 
+ 	return eval_scale(eval_sum(leaf->w0, leaf->w1, leaf->w2, leaf->w3, leaf->w4,

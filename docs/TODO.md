@@ -1,0 +1,157 @@
+# Follow-ups
+
+Open items from the optimisation work. See `docs/optimization-results.md` for
+what was measured and `docs/arm-tuning.md` for the ARM-specific list.
+
+Target workload throughout: one single-threaded edax per core (`-n 1`),
+`-h 21`, `-d 32..39 -selectivity 0`, positions with 12-30 discs, six workers
+per board, on a Rockchip RK3399 (2x Cortex-A72 + 4x Cortex-A53, ARMv8.0-A, no
+LSE, 512 KB L2 on the A53 cluster, no L3).
+
+## Sandbox tooling to add to `.box/Dockerfile`
+
+Ranked by what each would actually unlock. The sandbox currently has no
+perf, gdb or valgrind, and the apt mirrors return 403 for anything not already
+cached, so these have to be baked into the image.
+
+1. **`valgrind`** — the highest-value item, because cachegrind is a *simulator*:
+   no privileges, no hardware counters, fully deterministic, and the cache
+   geometry is configurable. That means the RK3399's cache hierarchy can be
+   modelled directly from this x86 box:
+
+       valgrind --tool=cachegrind --D1=32768,4,64 --LL=524288,16,64 \
+                ./lEdax-x86-64-v3 -solve problem/bench-midgame.obf -d 20 ...
+
+   This is the one measurement the whole analysis is missing. ~74% of the
+   workload is the leaf evaluator, whose core is `eval_sum`: 47 scattered
+   2-byte loads into a 452 KB per-ply weight slice. On this EPYC those mostly
+   hit cache; on an A53 with 512 KB of L2 shared by four cores they will not,
+   and *every* judgement about what to optimise next for the real target hangs
+   on how cache-bound that actually is. Caveat to respect when reading the
+   output: cachegrind models no hardware prefetcher, so absolute miss counts
+   are an upper bound; comparisons between variants are still sound.
+2. **`linux-perf`** — real hardware counters on x86 (IPC, cache-misses,
+   branch-misses, stalled cycles). `/proc/sys/kernel/perf_event_paranoid` is 2
+   here, so user-space-only events work without extra capabilities. Needs a
+   `linux-perf` build matching the running kernel. Would let the sampling
+   profiler in `bench/` be checked against ground truth, and would settle the
+   skid problem that made `bench/annotate.py` mislead us once already (see
+   "Tried and rejected" in `docs/optimization-results.md`).
+3. **`qemu-user-static` + an aarch64 sysroot** — would let ARM code actually
+   *run*. Emulated timings are useless, but correctness is not, and there is a
+   real gap here: nothing in this work establishes that `MOVE_GENERATOR`
+   15/16/17, `COUNT_LAST_FLIP` 11/12, or the two disabled NEON stability
+   blocks in `board.c` compute correct answers — only that they compile. A
+   differential `-solve` run against the x86 reference would settle it. It
+   would also remove the glibc-header shim that `bench/check-aarch64.sh`
+   currently needs (see that script; there is no aarch64 sysroot, so the three
+   genuinely x86-specific headers are substituted).
+4. **`gdb`** — low priority for performance work, but worth having the moment a
+   wrong-score bug appears, which is exactly when it is most annoying not to
+   have it.
+
+Already installed and under-used: **`llvm-mca`**, which models the Cortex-A53
+and Cortex-A72 pipelines (`llvm-mca -mtriple=aarch64 -mcpu=cortex-a53`,
+verified to report the correct dispatch width of 2 for the A53). This gives
+static, cycle-level scheduling analysis of ARM code from this x86 box, which
+is the best available substitute for running on the Rock. Worth pointing at
+`eval_sum` and the `search_eval_1` move loop.
+
+## PGO on the Rock
+
+PGO is the largest single win measured (-4.9% on top of the source changes,
+-12.72% cumulative at `-d 32`) and needs no code review.
+`bench/pgo-workload.sh` trains on the real workload rather than the
+Makefile's mix of `-bench`, an exact endgame solve and book autoplay.
+
+Two routes, and the cheap one probably suffices:
+
+* **Native on the Rock.** Run `bench/pgo-workload.sh armv8-a+crc` there.
+  Strictly the most accurate, because it profiles every function including the
+  NEON-only ones. Slow: the training run is a search, and the Rock is perhaps
+  5-8x slower than the dev box, so lower `-d` in the script if needed (the
+  script already trains at `-d 22` purely for speed; the code paths exercised
+  are the same ones).
+* **Train on x86, build on ARM — verified to work.** A clang profile records
+  branch and call frequencies keyed by function, and this search is
+  deterministic: node counts are bit-identical between the x86 and ARM builds,
+  so the same positions take the same branches. Measured: feeding the
+  x86-generated `.profdata` into an aarch64 compile reports only **6 of 833
+  functions mismatched**, and **355 of 749** common text symbols change under
+  it, including every hot search function (`search_eval_1`, `search_eval_2`,
+  `NWS_shallow`, `NWS_midgame`, `hash_get`, `movelist_sort`, `hash_store`,
+  `search_ETC_NWS`, `solve_3`).
+
+      # on the dev box
+      bench/pgo-workload.sh x86-64-v3          # leaves src/edax-workload.profdata
+      # on the Rock, same source tree, same clang major version
+      make build ARCH=armv8-a+crc \
+           DFLAGS="-fprofile-instr-use=/path/to/edax-workload.profdata \
+                   -Wno-profile-instr-out-of-date"
+
+  What the 6 mismatches cost: they are exactly the functions with
+  arch-divergent `#ifdef` bodies — `get_moves`, `eval_update` and
+  `movelist_evaluate_fast` were measured as unchanged in size under the
+  cross-arch profile, i.e. they keep correct code but lose layout tuning.
+  `movelist_evaluate_fast` is 4.2% of runtime, the other two are small and
+  mostly straight-line, so the loss is probably minor — but that is an
+  estimate, not a measurement. Native training covers them; this route does
+  not.
+
+  Requires the same source tree and the same clang major version on both
+  sides, or the mismatch count will climb.
+
+## Deferred optimisations
+
+Measured or analysed but not applied, with the reason.
+
+* **Bucket-aligned hash indexing** (`hash_code & hash_mask & ~3ull`). A 4-way
+  bucket is 96 bytes at an arbitrary multiple-of-24 offset, so it spans 3
+  cache lines for 3 of the 8 possible alignments (2.375 on average). Aligning
+  the bucket base makes it exactly 2 always, with no extra memory and only 2
+  prefetches needed instead of 3. Changes the entry-to-bucket mapping, so node
+  counts change: belongs with the search-altering experiments and must be
+  measured for playing strength as well as speed.
+* **`madvise(MADV_HUGEPAGE)` on the 52.7 MB weight table.** 47 random accesses
+  across a 452 KB slice touch ~110 4 KB pages, far beyond any L1 TLB, so huge
+  pages should help. Unmeasurable in this sandbox: `madvise(MADV_HUGEPAGE)`
+  returns `EINVAL` and `/proc/meminfo` reports no `AnonHugePages`. On the Rock,
+  try `echo always > /sys/kernel/mm/transparent_hugepage/enabled` first — it
+  needs no code change at all.
+* **Relaxing the per-node `_Atomic Stop` acquire load** when
+  `allow_node_splitting` is false. On ARMv8.0-A that is an `LDAR` per node:
+  cheaper than the per-node mutexes already removed, but not free. Needs a
+  non-atomic mirror field to do safely.
+* **Hoisting the duplicated `search_time(master)`** in
+  `search_check_timeout()`. Almost certainly equivalent, but the second read
+  happens after a possible `search_adjust_time()`, so reusing the first
+  timestamp changes which value is compared against a freshly-raised
+  `time.extra`. With ~97% of clock probes already gone the remaining gain is
+  noise.
+* **Zobrist-style incrementally-updatable hash code.** `board_get_hash_code()`
+  calls `crc32c_u64` twice per call at essentially every node; a Zobrist hash
+  would make that nearly free. It changes which positions collide in the
+  table, so node counts change — search-altering, needs a strength check.
+* **The leaf evaluator's footprint**, which is where any further large win has
+  to come from, since it is still ~74% of the workload. `eval_sum`'s 47 loads
+  are irreducible without changing the evaluation function, so the lever is
+  the resident size: the weights are unpacked 4x at load time (13.3 MB on disk
+  -> 52.7 MB resident) to avoid computing a symmetry-folded index. Re-folding
+  would quarter the footprint but add a dependent load per feature, which is
+  the wrong trade on an in-order A53 — *unless* the cache-miss saving
+  outweighs it. Item 1 above (cachegrind with RK3399 geometry) is how to find
+  out without a Rock.
+
+## Known defects not fixed
+
+* The disabled `#if 0 && USE_SIMD && defined(__AVX2__)` block in
+  `eval_accumulate` (`src/eval.c`) **does not compile** even on pristine
+  upstream: `static const __m256i o[] = { _mm256_set_epi32(...) }` is not a
+  constant expression under clang. Pre-existing and unrelated to any change
+  here; it just means the commented-out "vectorised version" cannot be
+  re-enabled as written.
+* `FLIP[]` in the flip generators is non-`const`.
+* `x_to_bit(x)` could be a shift rather than a table load, but **not
+  globally**: `X_TO_BIT[64..65]` is a deliberate PASS/NOMOVE hack and
+  `move.c` takes the array's address. Any such change has to be scoped to call
+  sites known to pass a real square.

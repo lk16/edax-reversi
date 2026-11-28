@@ -1,0 +1,201 @@
+# Optimising edax for the selective-midgame worker load
+
+Target workload: one single-threaded edax process per core (`-n 1`), hash
+table `-h 21`, selective midgame search `-d 32..39 -selectivity 0` (73%) from
+positions with 12-30 discs on the board, six workers per board.
+
+Target hardware: Radxa Rock 4C+ / Rockchip RK3399 — 2x Cortex-A72 (1 MB
+shared L2) + 4x Cortex-A53 (512 KB shared L2), no L3, ARMv8.0-A (NEON, **no**
+LSE atomics, no dotprod, no SVE), 3.8 GB shared by the six workers.
+
+Everything below was measured on an x86-64 host (AMD EPYC, AVX2/BMI2, no
+AVX-512) as a proxy. **Nothing was timed on ARM.** Claims about the ARM target
+are marked as such and listed in `docs/arm-tuning.md` for benchmarking on a
+real Rock.
+
+## Headline
+
+`-d 32 -selectivity 0 -n 1 -h 21`, 20 positions at 12-30 discs
+(`bin/problem/bench-midgame.obf`, 12.95 G nodes), `bench/race.sh -r 3`:
+
+| build | best CPU | nodes | vs baseline |
+|---|---|---|---|
+| baseline `5660972` | 719.173 s | 12953787913 | — |
+| baseline again, under a second name | 716.978 s | 12953787913 | -0.31% |
+| all changes | 663.009 s | 12953787913 | **-7.81%** |
+| all changes + `bench/pgo-workload.sh` | 627.687 s | 12953787913 | **-12.72%** |
+
+The second row is the control: the same binary raced against itself, which
+measures the protocol's noise floor. 0.31% there is what makes the other two
+rows meaningful.
+
+Every build reports the identical node count, and a per-position diff of
+baseline against the final build matches on score, principal variation **and**
+per-position node count for all 20 positions. These are pure speedups: same
+search, same answers, less time. No change here alters what the search does,
+so there is no node-count or score trade-off to weigh.
+
+### Correctness gate
+
+`-solve ... -n 1 -l 60`, failures would print `Erroneous move`/`Erroneous
+score`; all files report zero.
+
+| file | result | nodes |
+|---|---|---|
+| `fforum-1-19.obf` | clean | 2230985 |
+| `fforum-20-39.obf` | clean | 107413861 |
+| `fforum-40-59.obf` | see below | |
+| `fforum-60-79.obf` | see below | |
+
+## Where the time goes
+
+1 kHz sampling profile (`bench/sampler.c`) of the real workload, share of
+total samples:
+
+| symbol | baseline | after |
+|---|---|---|
+| `search_eval_1` | 35.7% | 37.2% |
+| `eval_accumulate` -> `eval_sum` | 21.6% | 21.9% |
+| `search_eval_2` | 14.6% | 15.0% |
+| `NWS_shallow` | 7.3% | 8.2% |
+| *unattributed (vDSO `clock_gettime`)* | 4.1% | 0% |
+| `movelist_evaluate_fast` | 3.5% | 4.2% |
+| `hash_get` | 3.5% | 3.7% |
+| `NWS_midgame` | 3.2% | 3.9% |
+| `movelist_sort` | 1.4% | 1.5% |
+| `search_check_timeout` | 0.6% | — |
+| `solve_2` | 1.0% | 0.9% |
+
+Two things worth reading off this:
+
+* **~72-74% of the workload is the leaf evaluator.** At these depths the tree
+  is dominated by its bottom three plies. Anything that is not the eval or the
+  shallow search is rounding error, which is why the endgame solver and
+  `count_last_flip` (together under 1.5%) are not worth tuning for this load
+  however attractive the ARM variants look.
+* Shares are of a *smaller* total afterwards, so the eval's share rising means
+  everything around it shrank.
+
+`eval_sum` is 47 scattered 2-byte loads into `EVAL_WEIGHT[ply][player]`, a
+452 KB region per ply per colour (52.7 MB over all 61 plies and both colours,
+unpacked at load time from the 13.3 MB `eval.dat`). On this EPYC those mostly
+hit cache. On an A53 with 512 KB of L2 shared between four cores they will
+not, so **the leaf eval is expected to be an even larger share of the ARM
+profile** than it is here.
+
+## The changes
+
+### `50b6d52` Hoist the loop invariants out of the depth-1 leaf evaluator
+
+`search_eval_1` looped over the moves calling `eval_update()`;
+`eval_accumulate()`; `eval_restore()`. Every child of a depth-1 node is
+evaluated at the same ply and for the same colour, but `eval_update()` stores
+`eval->ply`/`eval->player` and `eval_accumulate()` reads them straight back,
+so the weight base pointer `EVAL_WEIGHT[ply][player]` — a store-to-load
+forward feeding a dependent load — plus its four derived offsets were
+recomputed once per move, and `eval_accumulate()` stayed an out-of-line call
+nothing could be hoisted across.
+
+Split into `eval_features_after()` (the feature update) and `eval_sum()` (the
+47-weight sum), then `eval_leaf_begin()` computes the invariants once per node
+and `eval_leaf_score()` does update-and-sum without touching `eval->ply` or
+`eval->player` at all.
+
+### `wt-hash` Drop the hash spinlock when single-threaded, fix the probe prefetch
+
+`hash_store`/`hash_update`/`hash_get` took an `atomic_exchange` acquire plus
+an `atomic_store` release on every call even at `-n 1`, where no other thread
+can touch the table. Now gated on a `lockless` flag set at init from
+`options.n_task`; the multithreaded path is unchanged but for one
+well-predicted branch.
+
+Separately, a 4-way bucket is 96 bytes at an arbitrary multiple-of-24 offset,
+so bucket start offsets cycle through `{0,8,16,24,32,40,48,56}` mod 64 and the
+probe spans **3** cache lines for `{40,48,56}` and 2 for the rest — 2.375 on
+average. `hash_prefetch` only hinted the first and last way, missing exactly
+one line in each 3-line case. Now three hints, the minimum that provably
+covers any span.
+
+### `wt-st` Skip the per-node mutex, and stop reading the clock every node
+
+`node_init()` called real `pthread_mutex_init`/`pthread_cond_init` on *every*
+`NWS_midgame`/`PVS_midgame` node and `node_free()` destroyed them again, with
+`node_update`/`node_first_move`/`node_next_move` locking per move — all of it
+at `-n 1`, where `search->allow_node_splitting` is already false. A `Node`
+only becomes visible to another thread via `task_set()`, reachable only from
+`node_split()`, which already short-circuits on that flag, and the flag is
+constant across a search tree.
+
+`search_check_timeout()` was called at the top of every midgame node and read
+the clock **twice** per call on the common path. Instrumented at `-d 24`:
+12496525 calls -> 325614 clock probes after gating, a 38x reduction, i.e. ~69
+`clock_gettime` per 1000 nodes down to ~1.8. Only the clock read is gated; the
+`search->stop` checks are untouched. This is the change that erased the 4.1%
+of unattributable profile samples.
+
+### `bench/pgo-workload.sh` Train PGO on this workload
+
+The Makefile's `pgo-build` trains on `-bench`, an exact endgame solve of
+fforum-20-39, book autoplay and the game counters — none of which resembles a
+selective midgame search from 12-30 discs. Training on the benchmark set
+instead is worth **-4.9% on top of the source changes** (-7.81% -> -12.72%),
+for 24 s of build time. This is a compiler feature, not an ISA one, so it
+should transfer to ARM directly; it is the single highest-value item in this
+whole document and needs no code review.
+
+### `e61db23` Fix a comment spliced into a mask constant
+
+Unrelated to performance, found while surveying the ARM paths.
+`count_last_flip_neon.c` square 46's horizontal mask read
+`0x0000fflipped disc count * 2.f0000000000` — a phrase from a doc comment
+further down the same file, inside a hex literal, introduced in `c9442dc`.
+`COUNT_LAST_FLIP=11` therefore did not compile at all. With the mask repaired
+to `0x0000ff0000000000`, all 64 rows of the table agree with the derived masks
+(`0xff << 8*(sq/8)` horizontal, `0x0101010101010101 << sq%8` vertical), zero
+mismatches.
+
+## Tried and rejected
+
+* **Order-preserving scan instead of the `foreach_empty` linked list** in the
+  leaf evaluators: **4.8% slower**, in all five repeats. See
+  `bench/README.md`. The instruction-level profile appeared to blame 12.7% of
+  `search_eval_1` on the list walk; those samples were skid, not stall cost.
+  A caution about trusting per-instruction attribution from a 1 kHz sampler on
+  an out-of-order core.
+* **Padding `Hash` to 32 bytes** so a bucket is 128 bytes: a bucket starts at
+  an arbitrary *entry* index, not a bucket boundary, so offsets become
+  `{0,32}` and a 128-byte span from 32 still covers 3 lines — 2.5 lines
+  average, *worse* than the 2.375 we have, for +33% memory and bandwidth.
+  Implemented behind `HASH_PADDED_ENTRY` for the record, left off.
+* **`madvise(MADV_HUGEPAGE)` on the 52.7 MB weight table.** 47 random accesses
+  across 452 KB touch ~110 4 KB pages, far past any L1 TLB, so huge pages
+  should help — but `madvise(MADV_HUGEPAGE)` returns `EINVAL` in this sandbox
+  and `/proc/meminfo` reports no `AnonHugePages`, so it cannot be measured
+  here at all. Not committed. On the Rock, try
+  `echo always > /sys/kernel/mm/transparent_hugepage/enabled` first — it needs
+  no code change. See `docs/arm-tuning.md`.
+
+## Not done, worth considering
+
+* **Bucket-aligned hash indexing** (`hash_code & hash_mask & ~3ull`): makes a
+  probe span exactly 2 cache lines always, no extra memory, 2 prefetches
+  instead of 3. It changes the entry-to-bucket mapping, so node counts change
+  — it belongs with the search-altering experiments and must be measured for
+  strength as well as speed.
+* **Relaxing the per-node `_Atomic Stop` acquire load** when
+  `allow_node_splitting` is false. On ARMv8.0-A that is an `LDAR` per node:
+  cheaper than the mutexes just removed, but not free. Needs a non-atomic
+  mirror field.
+* **Hoisting the duplicated `search_time(master)`** inside
+  `search_check_timeout`. Almost certainly equivalent, but the second read
+  happens after a possible `search_adjust_time()`, so reusing the first
+  timestamp changes which value is compared against a freshly-raised
+  `time.extra`. With 97% of probes already gone the remaining gain is noise.
+* **The leaf eval itself**, which is still ~74% of the workload and where any
+  further large win has to come from. `eval_sum`'s 47 loads are irreducible
+  without changing the evaluation function; the lever is the *footprint*. The
+  weights are unpacked 4x at load time (13.3 MB on disk -> 52.7 MB resident)
+  to avoid computing a symmetry-folded index. Re-folding would quarter the
+  footprint but add a dependent load per feature, which is the wrong trade on
+  an in-order A53 — unless the cache-miss saving outweighs it, which only a
+  Rock can say.
