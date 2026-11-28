@@ -91,6 +91,7 @@ typedef struct Statistics {
 	uint64_t n_solve_2;
 	uint64_t n_solve_3;
 	uint64_t n_search_solve_4;
+	uint64_t n_solve_5;
 	uint64_t n_search_eval_0;
 	uint64_t n_search_eval_1;
 	uint64_t n_search_eval_2;

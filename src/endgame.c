@@ -300,50 +300,67 @@ static int solve_3(const uint64_t player, const uint64_t opponent, const int alp
 }
 
 /**
- * @brief Get the final score.
+ * @brief Get the final score at 4 empties.
  *
  * Get the final score, when 4 empty squares remain (min stage).
  *
- * @param search Search position.
- * @param alpha Upper score value.
- * @return The final score, as a disc difference.
+ * Takes the position and the empty squares by value, like solve_3 does, so
+ * that a parent which already knows them in registers (solve_5) does not have
+ * to publish them into the Search state and have them read back out of the
+ * SquareList again.
+ *
+ * @param player    player's discs.
+ * @param opponent  opponent's discs.
+ * @param alpha     Alpha bound (beta = alpha + 1).
+ * @param x1..x4    The four empty squares, in SquareList order.
+ * @param parity    Hole parity of the position.
+ * @param n_nodes   Node counter.
+ * @return The final score, as a disc difference, from the opponent's side.
  */
-static int search_solve_4(Search *search, const int alpha)
+static int solve_4(const uint64_t player, const uint64_t opponent, const int alpha,
+	int x1, int x2, int x3, int x4, const int parity, int64_t *n_nodes)
 {
-	const uint64_t player = search->board.player, opponent = search->board.opponent;
 	uint64_t flipped, next_player, next_opponent;
-	int64_t *n_nodes = &search->n_nodes;
-	SquareList *empties = search->empties;
-	int x1 = empties[NOMOVE].next;
-	int x2 = empties[x1].next;
-	int x3 = empties[x2].next;
-	int x4 = empties[x3].next;
 	int score, bestscore;
 	const int beta = alpha + 1;
 
-	SEARCH_STATS(++statistics.n_search_solve_4);
-	SEARCH_UPDATE_INTERNAL_NODES(search->n_nodes);
+	assert(bit_count(~(player | opponent)) == 4);
 
-	// stability cutoff
-	if (search_SC_NWS_4(search, alpha, &score)) return score;
+	SEARCH_STATS(++statistics.n_search_solve_4);
+	SEARCH_UPDATE_INTERNAL_NODES(*n_nodes);
+
+	// stability cutoff (the value form of search_SC_NWS_4)
+	if (USE_SC && alpha < -NWS_STABILITY_THRESHOLD[4]) {
+		CUTOFF_STATS(++statistics.n_stability_try;)
+		score = 2 * get_stability(opponent, player) - SCORE_MAX;
+		if (score > alpha) {
+			CUTOFF_STATS(++statistics.n_stability_low_cutoff;)
+			return score;
+		}
+	}
 
 	// parity based move sorting.
 	// The following hole sizes are possible:
 	//    4 - 1 3 - 2 2 - 1 1 2 - 1 1 1 1
 	// Only the 1 1 2 case needs move sorting.
-	if (!(search->parity & QUADRANT_ID[x1])) {
-		if (search->parity & QUADRANT_ID[x2]) {
-			if (search->parity & QUADRANT_ID[x3]) { // case 1(x2) 1(x3) 2(x1 x4)
+	// This is a *stable* partition into odd-parity-quadrant squares followed by
+	// even ones, which is therefore idempotent: re-sorting an already sorted
+	// x1..x4 is the identity.  That is what lets the pass below hand its own
+	// (sorted) x1..x4 straight back in and still enumerate in the same order as
+	// re-reading the unchanged SquareList would have done.
+	if (!(parity & QUADRANT_ID[x1])) {
+		if (parity & QUADRANT_ID[x2]) {
+			if (parity & QUADRANT_ID[x3]) { // case 1(x2) 1(x3) 2(x1 x4)
 				int tmp = x1; x1 = x2; x2 = x3; x3 = tmp;
 			} else { // case 1(x2) 1(x4) 2(x1 x3)
 				int tmp = x1; x1 = x2; x2 = x4; x4 = x3; x3 = tmp;
 			}
-		} else if (search->parity & QUADRANT_ID[x3]) { // case 1(x3) 1(x4) 2(x1 x2)
+		} else if (parity & QUADRANT_ID[x3]) { // case 1(x3) 1(x4) 2(x1 x2)
 			int tmp = x1; x1 = x3; x3 = tmp; tmp = x2; x2 = x4; x4 = tmp;
 		}
 	} else {
-		if (!(search->parity & QUADRANT_ID[x2])) {
-			if (search->parity & QUADRANT_ID[x3]) { // case 1(x1) 1(x3) 2(x2 x4)
+		if (!(parity & QUADRANT_ID[x2])) {
+			if (parity & QUADRANT_ID[x3]) { // case 1(x1) 1(x3) 2(x2 x4)
 				int tmp = x2; x2 = x3; x3 = tmp;
 			} else { // case 1(x1) 1(x4) 2(x2 x3)
 				int tmp = x2; x2 = x4; x4 = x3; x3 = tmp;
@@ -354,36 +371,34 @@ static int search_solve_4(Search *search, const int alpha)
 	// best move alphabeta search
 	if ((NEIGHBOUR[x1] & opponent) && (flipped = flip(x1, player, opponent))) {
 			next_player = opponent ^ flipped; next_opponent = player ^ (flipped | x_to_bit(x1));
-			bestscore = solve_3(next_player, next_opponent, alpha, x2, x3, x4, search->parity ^ QUADRANT_ID[x1], n_nodes);
+			bestscore = solve_3(next_player, next_opponent, alpha, x2, x3, x4, parity ^ QUADRANT_ID[x1], n_nodes);
 		if (bestscore <= alpha) return bestscore;
 	} else bestscore = SCORE_INF;
 
 	if ((NEIGHBOUR[x2] & opponent) && (flipped = flip(x2, player, opponent))) {
 		next_player = opponent ^ flipped; next_opponent = player ^ (flipped | x_to_bit(x2));
-			score = solve_3(next_player, next_opponent, alpha, x1, x3, x4, search->parity ^ QUADRANT_ID[x2], n_nodes);
+			score = solve_3(next_player, next_opponent, alpha, x1, x3, x4, parity ^ QUADRANT_ID[x2], n_nodes);
 		if (score <= alpha) return score;
 		else if (score < bestscore) bestscore = score;
 	}
 
 	if ((NEIGHBOUR[x3] & opponent) && (flipped = flip(x3, player, opponent))) {
 		next_player = opponent ^ flipped; next_opponent = player ^ (flipped | x_to_bit(x3));
-			score = solve_3(next_player, next_opponent, alpha, x1, x2, x4, search->parity ^ QUADRANT_ID[x3], n_nodes);
+			score = solve_3(next_player, next_opponent, alpha, x1, x2, x4, parity ^ QUADRANT_ID[x3], n_nodes);
 		if (score <= alpha) return score;
 		else if (score < bestscore) bestscore = score;
 	}
 
 	if ((NEIGHBOUR[x4] & opponent) && (flipped = flip(x4, player, opponent))) {
 		next_player = opponent ^ flipped; next_opponent = player ^ (flipped | x_to_bit(x4));
-			score = solve_3(next_player, next_opponent, alpha, x1, x2, x3, search->parity ^ QUADRANT_ID[x4], n_nodes);
+			score = solve_3(next_player, next_opponent, alpha, x1, x2, x3, parity ^ QUADRANT_ID[x4], n_nodes);
 		if (score < bestscore) bestscore = score;
 	}
 
 	// pass
 	if (bestscore == SCORE_INF) {
 		if (can_move(opponent, player)) { // pass ?
-			search_pass_endgame(search);
-				bestscore = -search_solve_4(search, -beta);
-			search_pass_endgame(search);
+			bestscore = -solve_4(opponent, player, -beta, x1, x2, x3, x4, parity, n_nodes);
 		} else { // gameover
 			bestscore = solve(opponent, 4);
 		}
@@ -391,6 +406,142 @@ static int search_solve_4(Search *search, const int alpha)
 
  	assert(SCORE_MIN <= bestscore && bestscore <= SCORE_MAX);
 	return bestscore;
+}
+
+/**
+ * @brief Get the final score at 5 empties.
+ *
+ * Get the final score, when 5 empty squares remain (max stage).
+ *
+ * The generic path for 5 empties is NWS_shallow_endgame, which keeps the
+ * position, the parity and the empty-square list in the Search structure and
+ * therefore pays search_update_endgame / search_restore_endgame -- a parity
+ * swap, a doubly linked list unlink/relink and a board update/restore, all
+ * through memory -- for every move it tries, and then makes its 4-empty child
+ * walk the SquareList again.  Here everything is carried in registers instead,
+ * exactly as solve_3 / solve_4 already do below 4 empties.
+ *
+ * Move enumeration order is identical to NWS_shallow_endgame's: all squares in
+ * odd-parity quadrants in SquareList order, then all squares in even-parity
+ * quadrants in SquareList order.  (With 5 empty squares the number of
+ * odd-parity quadrants is odd, so parity is never 0 nor 15 and
+ * NWS_shallow_endgame always takes its odd-then-even branch.)  That makes this
+ * function a pure speedup: it visits exactly the same nodes in exactly the
+ * same order, and so returns identical scores with identical node counts.
+ *
+ * @param player    player's discs.
+ * @param opponent  opponent's discs.
+ * @param alpha     Alpha bound (beta = alpha + 1).
+ * @param x1..x5    The five empty squares, in SquareList order.
+ * @param parity    Hole parity of the position.
+ * @param n_nodes   Node counter.
+ * @return The final score, as a disc difference, from the player's side.
+ */
+static int solve_5(const uint64_t player, const uint64_t opponent, const int alpha,
+	const int x1, const int x2, const int x3, const int x4, const int x5,
+	const int parity, int64_t *n_nodes)
+{
+	uint64_t flipped;
+	int score, bestscore;
+	int pass;
+	const int beta = alpha + 1;
+
+	assert(bit_count(~(player | opponent)) == 5);
+	assert(parity > 0 && parity < 15);
+
+	SEARCH_STATS(++statistics.n_solve_5);
+	SEARCH_UPDATE_INTERNAL_NODES(*n_nodes);
+
+	// stability cutoff (the value form of search_SC_NWS at 5 empties)
+	if (USE_SC && alpha >= NWS_STABILITY_THRESHOLD[5]) {
+		CUTOFF_STATS(++statistics.n_stability_try;)
+		score = SCORE_MAX - 2 * get_stability(opponent, player);
+		if (score <= alpha) {
+			CUTOFF_STATS(++statistics.n_stability_low_cutoff;)
+			return score;
+		}
+	}
+
+	bestscore = -SCORE_INF;
+
+	// Two passes over the squares in SquareList order: odd-parity quadrants
+	// first, then even ones.  `pass` is the value the parity test must match,
+	// so this is foreach_odd_empty followed by foreach_even_empty.
+	//
+	// The child gets the remaining four squares in SquareList order, which is
+	// what search_solve_4 would have read back out of the list.
+	#define SOLVE_5_TRY(x, a, b, c, d) \
+		if ((((parity & QUADRANT_ID[x]) != 0) == pass) \
+		 && (NEIGHBOUR[x] & opponent) && (flipped = flip(x, player, opponent))) { \
+			score = solve_4(opponent ^ flipped, player ^ (flipped | x_to_bit(x)), \
+				alpha, a, b, c, d, parity ^ QUADRANT_ID[x], n_nodes); \
+			if (score >= beta) return score; \
+			else if (score > bestscore) bestscore = score; \
+		}
+
+	for (pass = 1; pass >= 0; --pass) {
+		SOLVE_5_TRY(x1, x2, x3, x4, x5)
+		SOLVE_5_TRY(x2, x1, x3, x4, x5)
+		SOLVE_5_TRY(x3, x1, x2, x4, x5)
+		SOLVE_5_TRY(x4, x1, x2, x3, x5)
+		SOLVE_5_TRY(x5, x1, x2, x3, x4)
+	}
+	#undef SOLVE_5_TRY
+
+	// no move
+	if (bestscore == -SCORE_INF) {
+		if (can_move(opponent, player)) { // pass
+			bestscore = -solve_5(opponent, player, -beta, x1, x2, x3, x4, x5, parity, n_nodes);
+		} else { // gameover
+			bestscore = solve(player, 5);
+		}
+	}
+
+ 	assert(SCORE_MIN <= bestscore && bestscore <= SCORE_MAX);
+	return bestscore;
+}
+
+/**
+ * @brief Get the final score, when 4 empty squares remain (min stage).
+ *
+ * @param search Search position.
+ * @param alpha Upper score value.
+ * @return The final score, as a disc difference.
+ */
+static int search_solve_4(Search *search, const int alpha)
+{
+	const SquareList *empties = search->empties;
+	const int x1 = empties[NOMOVE].next;
+	const int x2 = empties[x1].next;
+	const int x3 = empties[x2].next;
+	const int x4 = empties[x3].next;
+
+	assert(search->n_empties == 4);
+
+	return solve_4(search->board.player, search->board.opponent, alpha,
+		x1, x2, x3, x4, search->parity, &search->n_nodes);
+}
+
+/**
+ * @brief Get the final score, when 5 empty squares remain (max stage).
+ *
+ * @param search Search position.
+ * @param alpha Alpha bound.
+ * @return The final score, as a disc difference.
+ */
+static int search_solve_5(Search *search, const int alpha)
+{
+	const SquareList *empties = search->empties;
+	const int x1 = empties[NOMOVE].next;
+	const int x2 = empties[x1].next;
+	const int x3 = empties[x2].next;
+	const int x4 = empties[x3].next;
+	const int x5 = empties[x4].next;
+
+	assert(search->n_empties == 5);
+
+	return solve_5(search->board.player, search->board.opponent, alpha,
+		x1, x2, x3, x4, x5, search->parity, &search->n_nodes);
 }
 
 /**
@@ -416,6 +567,8 @@ static int NWS_shallow_endgame(Search *search, const int alpha)
 	assert(SCORE_MIN <= alpha && alpha <= SCORE_MAX);
 	assert(0 <= search->n_empties && search->n_empties <= DEPTH_TO_SHALLOW_SEARCH);
 
+	if (search->n_empties == 5) return search_solve_5(search, alpha);
+
 	SEARCH_STATS(++statistics.n_NWS_shallow_endgame);
 	SEARCH_UPDATE_INTERNAL_NODES(search->n_nodes);
 
@@ -428,6 +581,7 @@ static int NWS_shallow_endgame(Search *search, const int alpha)
 			if ((NEIGHBOUR[x] & board->opponent) && board_get_move(board, x, &move)) {
 				search_update_endgame(search, &move);
 					if (search->n_empties == 4) score = search_solve_4(search, alpha);
+					else if (search->n_empties == 5) score = -search_solve_5(search, -beta);
 					else score = -NWS_shallow_endgame(search, -beta);
 				search_restore_endgame(search, &move);
 				if (score >= beta) return score;
@@ -439,6 +593,7 @@ static int NWS_shallow_endgame(Search *search, const int alpha)
 			if ((NEIGHBOUR[x] & board->opponent) && board_get_move(board, x, &move)) {
 				search_update_endgame(search, &move);
 					if (search->n_empties == 4) score = search_solve_4(search, alpha);
+					else if (search->n_empties == 5) score = -search_solve_5(search, -beta);
 					else score = -NWS_shallow_endgame(search, -beta);
 				search_restore_endgame(search, &move);
 				if (score >= beta) return score;
@@ -450,6 +605,7 @@ static int NWS_shallow_endgame(Search *search, const int alpha)
 			if ((NEIGHBOUR[x] & board->opponent) && board_get_move(board, x, &move)) {
 				search_update_endgame(search, &move);
 					if (search->n_empties == 4) score = search_solve_4(search, alpha);
+					else if (search->n_empties == 5) score = -search_solve_5(search, -beta);
 					else score = -NWS_shallow_endgame(search, -beta);
 				search_restore_endgame(search, &move);
 				if (score >= beta) return score;
