@@ -1310,10 +1310,11 @@ void search_stop_all(Search *search, const Stop stop)
 int search_guess(Search *search, const Board *board)
 {
 	HashData hash_data;
+	const uint64_t hash_code = board_get_hash_code(board);
 	int move = NOMOVE;
 
-	if (hash_get(&search->pv_table, board, board_get_hash_code(board), &hash_data)) move = hash_data.move[0];
-	if (move == NOMOVE && hash_get(&search->hash_table, board, board_get_hash_code(board), &hash_data)) move = hash_data.move[0];
+	if (hash_get(&search->pv_table, board, hash_code, &hash_data)) move = hash_data.move[0];
+	if (move == NOMOVE && hash_get(&search->hash_table, board, hash_code, &hash_data)) move = hash_data.move[0];
 
 	return move;
 }
