@@ -888,6 +888,68 @@ void search_restore_pass_midgame(Search *search)
 }
 
 /**
+ * @brief Update the search state after a move, in a shallow search.
+ *
+ * Same as search_update_midgame() minus the search height / node type
+ * bookkeeping.  Both are only read above the shallow search:
+ *
+ *  - search->node_type[] is read by NWS_midgame() (for inc_sort_depth) and by
+ *    search_probcut() (to save & restore it); it is written by the explicit
+ *    PV_NODE assignments in PVS_midgame()/PVS_root() and by search_clone().
+ *  - search->height is read by NWS_midgame() (PV_HASH_HEIGHT), node_update()
+ *    and task_search() (height == 0), pv_debug() (height == 1) and
+ *    search_clone().
+ *
+ * None of those is reachable from search_eval_1(), search_eval_2(),
+ * NWS_shallow(), PVS_shallow() or movelist_evaluate(): the shallow search
+ * only ever calls itself, the leaf evaluators and search_solve*().  So inside
+ * a shallow subtree the two fields can be left frozen at the value the
+ * enclosing midgame node gave them.
+ *
+ * @param search  search.
+ * @param move    played move.
+ */
+void search_update_shallow(Search *search, const Move *move)
+{
+	search_swap_parity(search, move->x);
+	empty_remove(search->empties, move->x);
+	board_update(&search->board, move);
+	eval_update(&search->eval, move);
+	--search->n_empties;
+	assert(search->n_empties >= 0);
+}
+
+/**
+ * @brief Restore the search state as before a move, in a shallow search.
+ *
+ * @param search  search.
+ * @param move    played move.
+ */
+void search_restore_shallow(Search *search, const Move *move)
+{
+	search_swap_parity(search, move->x);
+	empty_restore(search->empties, move->x);
+	board_restore(&search->board, move);
+	eval_restore(&search->eval);
+	++search->n_empties;
+}
+
+/**
+ * @brief Update or restore the search state over a passing move, in a shallow
+ * search.
+ *
+ * Its own inverse, as search_pass_endgame() is: with the height left alone
+ * there is nothing asymmetric left to do.
+ *
+ * @param search  search.
+ */
+void search_pass_shallow(Search *search)
+{
+	board_pass(&search->board);
+	eval_pass(&search->eval);
+}
+
+/**
  * @brief Compute the pv_extension.
  *
  * @param depth Depth.

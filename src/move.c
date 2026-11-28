@@ -399,7 +399,7 @@ void movelist_evaluate(MoveList *movelist, Search *search, const HashData *hash_
 				score = SQUARE_VALUE[move->x]; // square type
 				if (search->parity & QUADRANT_ID[move->x]) score += w_parity;
 
-				search_update_midgame(search, move);
+				search_update_shallow(search, move);
 					SEARCH_UPDATE_ALL_NODES(search->n_nodes);
 #if USE_SIMD && defined(__AVX2__)
 					const __m128i m_pm =  get_moves_and_potential(_mm256_set1_epi64x(board->player), _mm256_set1_epi64x(board->opponent));
@@ -426,7 +426,7 @@ void movelist_evaluate(MoveList *movelist, Search *search, const HashData *hash_
 						score += ((SCORE_MAX - PVS_shallow(search, SCORE_MIN, -sort_alpha, sort_depth))) * W_EVAL; // > 3 level bonus
 						break;
 					}
-				search_restore_midgame(search, move);
+				search_restore_shallow(search, move);
 			}
 			move->score = score;
 		}

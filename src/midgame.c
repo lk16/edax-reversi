@@ -93,9 +93,9 @@ int search_eval_1(Search *search, const int alpha, int beta)
 		else if (bestscore >= EVAL_MAX) bestscore = EVAL_MAX;
 	} else {
 		if (can_move(board->opponent, board->player)) {
-			search_update_pass_midgame(search);
+			search_pass_shallow(search);
 				bestscore = -search_eval_1(search, -beta, -alpha);
-			search_restore_pass_midgame(search);
+			search_pass_shallow(search);
 		} else { // game over
 			bestscore = search_solve(search);
 		}
@@ -133,9 +133,9 @@ int search_eval_2(Search *search, int alpha, const int beta)
 		foreach_empty(x, search->empties) {
 			if (moves & x_to_bit(x)) {
 				board_get_move(board, x, &move);
-				search_update_midgame(search, &move);
+				search_update_shallow(search, &move);
 					score = -search_eval_1(search, -beta, -alpha);
-				search_restore_midgame(search, &move);
+				search_restore_shallow(search, &move);
 				if (score > bestscore) {
 					bestscore = score;
 					if (bestscore >= beta) break;
@@ -145,9 +145,9 @@ int search_eval_2(Search *search, int alpha, const int beta)
 		}
 	} else {
 		if (can_move(board->opponent, board->player)) {
-			search_update_pass_midgame(search);
+			search_pass_shallow(search);
 				bestscore = -search_eval_2(search, -beta, -alpha);
-			search_restore_pass_midgame(search);
+			search_pass_shallow(search);
 		} else {
 			bestscore = search_solve(search);
 		}
@@ -300,10 +300,10 @@ int NWS_shallow(Search *search, const int alpha, int depth, HashTable *hash_tabl
 
 	if (movelist_is_empty(&movelist)) { // no moves ?
 		if (can_move(board->opponent, board->player)) { // pass ?
-			search_update_pass_midgame(search);
+			search_pass_shallow(search);
 				bestscore = -NWS_shallow(search, -beta, depth, hash_table);
 				bestmove = PASS;
-			search_restore_pass_midgame(search);
+			search_pass_shallow(search);
 		} else { // game-over !
 			bestscore = search_solve(search);
 			bestmove = NOMOVE;
@@ -319,9 +319,9 @@ int NWS_shallow(Search *search, const int alpha, int depth, HashTable *hash_tabl
 		// loop over all moves
 		bestscore = -SCORE_INF; bestmove = NOMOVE;
 		foreach_move(move, &movelist) {
-			search_update_midgame(search, move);
+			search_update_shallow(search, move);
 				score = -NWS_shallow(search, -beta, depth - 1, hash_table);
-			search_restore_midgame(search, move);
+			search_restore_shallow(search, move);
 			if (score > bestscore) {
 				bestscore = score;
 				bestmove = move->x;
@@ -383,10 +383,10 @@ int PVS_shallow(Search *search, int alpha, int beta, int depth)
 
 	if (movelist_is_empty(&movelist)) { // no moves ?
 		if (can_move(board->opponent, board->player)) { // pass ?
-			search_update_pass_midgame(search);
+			search_pass_shallow(search);
 				bestscore = -PVS_shallow(search, -beta, -alpha, depth);
 				bestmove = PASS;
-			search_restore_pass_midgame(search);
+			search_pass_shallow(search);
 		} else { // game-over !
 			bestscore = search_solve(search);
 			bestmove = NOMOVE;
@@ -403,7 +403,7 @@ int PVS_shallow(Search *search, int alpha, int beta, int depth)
 		bestscore = -SCORE_INF; bestmove = NOMOVE;
 		lower = alpha;
 		foreach_move(move, &movelist) {
-			search_update_midgame(search, move);
+			search_update_shallow(search, move);
 				if (bestscore == -SCORE_INF) {
 					score = -PVS_shallow(search, -beta, -lower, depth - 1);
 				} else {
@@ -412,7 +412,7 @@ int PVS_shallow(Search *search, int alpha, int beta, int depth)
 						score = -PVS_shallow(search, -beta, -lower, depth - 1);
 					}
 				}
-			search_restore_midgame(search, move);
+			search_restore_shallow(search, move);
 			if (score > bestscore) {
 				bestscore = score;
 				bestmove = move->x;
