@@ -67,6 +67,70 @@
 #define COUNT_LAST_FLIP_NEON_VADDVQ  12    // 36.7
 #define COUNT_LAST_FLIP_SVE_LZCNT    13    // untested (unsupported on ARM-cortex-A76)
 
+/**
+ * @brief aarch64: the ARM defaults above dispatch through function pointers.
+ *
+ * The Mnps figures in the two tables above were measured on a Raspberry Pi 5,
+ * i.e. a Cortex-A76: 4-wide out-of-order, 64 KB L1I, with a real
+ * indirect-branch target predictor.  Both ARM defaults that won there,
+ * MOVE_GENERATOR_NEON_BITSCAN and COUNT_LAST_FLIP_KINDERGARTEN, are the
+ * variants built out of 64 (resp. 65) per-square leaf functions reached through
+ * a function-pointer table -- FLIP[x](P, O) and last_flip[x](P).  They win on a
+ * core that predicts those indirect branches and has the I-cache to hold all
+ * the leaves, because the per-square masks then cost nothing: they are
+ * immediates in each leaf.
+ *
+ * Neither premise holds on a Cortex-A53 (in-order, 2-wide, 32 KB L1I, no
+ * indirect-target predictor beyond the BTB), which is four of the six cores on
+ * an RK3399.  There, every such call is a likely pipeline flush, and the
+ * "immediates are free" argument is weaker on A64 anyway: materialising one
+ * arbitrary 64-bit mask takes four instructions (mov + 3 movk), so a
+ * KINDERGARTEN leaf such as count_last_flip_E4 is 34 instructions of which 12
+ * are just building its three masks.
+ *
+ * Measured on the -O3 aarch64 object (-march=armv8-a+crc), counting indirect
+ * calls in solve_2, which is the hottest function in an exact endgame solve:
+ *
+ *   COUNT_LAST_FLIP  MOVE_GENERATOR     .text   solve_2   blr in solve_2
+ *   KINDERGARTEN     NEON_BITSCAN      395828      1300     24   <- defaults
+ *   CARRY_64         NEON_BITSCAN      396104      1300     24
+ *   NEON             NEON_BITSCAN      390012      2872      6
+ *   NEON_VADDVQ      NEON_BITSCAN      389868      2728      6
+ *   PLAIN            NEON_BITSCAN      388088       536      6
+ *   KINDERGARTEN     NEON_PPFILL       392416      2476     18
+ *   KINDERGARTEN     NEON_RBIT         382244      2192     18
+ *   PLAIN            NEON_PPFILL       384676      1712      0
+ *   PLAIN            NEON_RBIT         374508      1432      0
+ *
+ * and the table footprint each COUNT_LAST_FLIP variant puts in L1D, which is
+ * also only 32 KB on an A53 and is shared with the hash table and the eval
+ * weights:
+ *
+ *   variant        leaf code   tables   tables are
+ *   KINDERGARTEN        7388     2568   COUNT_FLIP 2048 + last_flip 520 (.data!)
+ *   CARRY_64            7664     1800   six tables 1280 + last_flip 520
+ *   PLAIN                  0     3072   COUNT_FLIP 2048 + mask_d 1024
+ *   NEON                   0     4096   COUNT_FLIP 2048 + mask_dvhd 2048
+ *   NEON_VADDVQ            0     4096   COUNT_FLIP 2048 + mask_dvhd 2048
+ *
+ * So on an A53 the trade is the other way round from the A76: PLAIN has 1 KB
+ * more table but no leaf code at all, no indirect call, and a solve_2 that is
+ * 2.4x smaller.  Note also that last_flip[] and FLIP[] are *not* const, so they
+ * live in writable .data and are relocated at load time.
+ *
+ * This has not been measured on an A53 -- it cannot be from an x86 host -- so
+ * the defaults are left alone.  To race it on the target, no source change is
+ * needed, only -D:
+ *
+ *   make build ARCH=armv8-a+crc TUNE=cortex-a53
+ *   make build ARCH=armv8-a+crc TUNE=cortex-a53 DFLAGS=-DCOUNT_LAST_FLIP=3
+ *   make build ARCH=armv8-a+crc TUNE=cortex-a53 \
+ *        DFLAGS='-DCOUNT_LAST_FLIP=3 -DMOVE_GENERATOR=16'
+ *
+ * and race them with bench/race.sh on an exact endgame workload (see the note
+ * on DEPTH_MIDGAME_TO_ENDGAME below for why -d 32 is the wrong instrument).
+ */
+
 /**move generation. */
 #ifndef MOVE_GENERATOR
 	#ifdef __AVX512__
@@ -165,7 +229,33 @@
 /** Switch from midgame to endgame search (faster but less node efficient) at this depth. */
 #define DEPTH_TO_LOCAL_ENDGAME 10
 
-/** Switch from midgame to endgame search (faster but less node efficient) at this depth. */
+/**
+ * Switch from midgame to endgame search (faster but less node efficient) at
+ * this depth.
+ *
+ * The condition at the one call site, midgame.c's NWS_midgame, is
+ * `n_empties <= depth && depth < DEPTH_MIDGAME_TO_ENDGAME`, and every ply
+ * decrements both n_empties and depth.  So whether a fixed-depth search ever
+ * reaches endgame.c at all is decided at the root, by whether the requested
+ * depth is at least n_empties:
+ *
+ *  * `options.depth >= n_empties`: root.c's iterative_deepening clamps
+ *    `search->depth = end = search->n_empties`, so n_empties == depth holds at
+ *    every ply and the whole sub-tree below 15 empties is the exact solver.
+ *    Measured on one 30-disc position at `-d 39 -selectivity 0`: edax reports
+ *    the search as 34@73%, and about half the samples land in endgame.c.
+ *
+ *  * `options.depth < n_empties`: the gap n_empties - depth never closes, so
+ *    `n_empties <= depth` is never satisfied and the exact solver is reached
+ *    only down the thin PV-extension spine (midgame.c's USE_PV_EXTENSION jump
+ *    to `depth = n_empties`).  Measured on 12-16 disc positions at `-d 32`:
+ *    endgame.c is entered exactly zero times.  On 26-30 disc positions at
+ *    `-d 32` it is 0.34% of samples.
+ *
+ * This matters when benchmarking: a `-d 32` run over 12-30 disc positions does
+ * not exercise the endgame solver, and a `-d 39` run over the same positions
+ * exercises it heavily for the 26+ disc ones and not at all for the rest.
+ */
 #define DEPTH_MIDGAME_TO_ENDGAME 15
 
 /** Switch from midgame result (evaluated score) to endgame result (exact score) at this number of empties. */
