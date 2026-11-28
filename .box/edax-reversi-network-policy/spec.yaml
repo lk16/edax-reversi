@@ -1,0 +1,24 @@
+# syntax=docker/sandbox-kit:3
+# The agent's own API calls and nothing else: the C toolchain is baked into the edax-sandbox
+# template (.box/Dockerfile) and the build fetches nothing. Whatever is missing here is a 403 in the
+# sandbox, not a bug.
+schemaVersion: "3"
+kind: mixin
+# v3 has no name field: a kit is named by the reference it is used by.
+displayName: edax-reversi network policy
+description: The agent's own API calls and nothing else
+
+capabilities:
+  - type: com.docker.sandbox/network-policy@2
+    config:
+      runtime:
+        allow:
+          - api.anthropic.com:443   # the agent's own API calls (not auto-included by the claude kit)
+
+  - type: com.docker.sandbox/lifecycle@1
+    config:
+      startup:
+        # The trailing check fails startup if anything clipboard-named survives, so a rename in the
+        # image is loud rather than a silent no-op.
+        - command: ["sudo", "sh", "-c", "cd /usr/local/bin && rm -f clipboard-bridge sbx-clipboard sbx-clipboard-write wl-copy wl-paste xclip xsel pbcopy clip.exe && ! ls | grep -i clipboard"]
+          description: Remove the clipboard bridge and its shims (no documented off-switch exists)
