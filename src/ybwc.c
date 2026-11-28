@@ -87,8 +87,6 @@ static inline void node_unlock(Node *node)
  */
 void node_init(Node* node, Search *search, const int alpha, const int beta, const int depth, const int n_moves, Node* parent)
 {
-	int i;
-
 	assert(node != NULL);
 	assert(SCORE_MIN <= alpha && alpha <= SCORE_MAX);
 	assert(SCORE_MIN <= beta && beta <= SCORE_MAX);
@@ -112,7 +110,10 @@ void node_init(Node* node, Search *search, const int alpha, const int beta, cons
 	node->n_moves_done = 0;
 	node->parent = parent;
 	node->search = search;
-	for (i = 0; i < SPLIT_MAX_SLAVES; ++i) node->slave[i] = NULL;
+	// node->slave[] is deliberately left uninitialized: every read of it is
+	// bounded by n_slave (node_wait_slaves(), node_update(), task_search()),
+	// and the only writer appends at node->slave[node->n_slave++], so no entry
+	// below n_slave is ever read before being written.
 	node->n_slave = 0;
 	node->stop_point = false;
 	node->is_waiting = false;
