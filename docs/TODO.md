@@ -8,6 +8,14 @@ Target workload throughout: one single-threaded edax per core (`-n 1`),
 per board, on a Rockchip RK3399 (2x Cortex-A72 + 4x Cortex-A53, ARMv8.0-A, no
 LSE, 512 KB L2 on the A53 cluster, no L3).
 
+That grid has two shapes (see the headline of `docs/optimization-results.md`).
+In the unclamped *midgame corner* the pattern evaluator is ~74% of the work and
+the endgame solver is never entered. In the 12 *clamped* cells
+(`depth >= 64 - discs`) the endgame solver is 66% of all nodes. Those cells are
+>90% of production CPU. Most of the profiling below was done on the midgame
+corner, so read any "share of runtime" figure as a midgame-corner figure unless
+it says otherwise.
+
 ## Sandbox tooling to add to `.box/Dockerfile`
 
 Ranked by what each would actually unlock. The sandbox currently has no
@@ -26,7 +34,8 @@ cached, so these have to be baked into the image.
    It is not: trace-driven simulation over 91.2 M real weight accesses shows
    44.8 of `eval_sum`'s 47 loads hit L1 and a 512 KB-resident table is within
    0.8 ns of an L1-resident one, so the RK3399's L2 is ample and the memory
-   term is only ~3.5% of total runtime (see `docs/optimization-results.md`).
+   term is only ~3.5% of midgame-corner runtime, and the evaluator is largely
+   bypassed in the clamped corner (see `docs/optimization-results.md`).
    Cachegrind would still be useful for confirming that on actual RK3399
    geometry and for any future layout work, but it is no longer the critical
    missing measurement. Caveat if used: cachegrind models no hardware
@@ -57,23 +66,28 @@ and Cortex-A72 pipelines (`llvm-mca -mtriple=aarch64 -mcpu=cortex-a53`,
 verified to report the correct dispatch width of 2 for the A53). This gives
 static, cycle-level scheduling analysis of ARM code from this x86 box, which
 is the best available substitute for running on the Rock. Worth pointing at
-`eval_sum` and the `search_eval_1` move loop.
+the endgame solver first (`solve_2` alone is 31% of clamped-corner samples, and
+that corner is >90% of production CPU), then `eval_sum` and the
+`search_eval_1` move loop for the midgame corner.
 
 ## PGO on the Rock
 
-PGO is the largest single win measured (-4.9% on top of the source changes,
--12.72% cumulative at `-d 32`) and needs no code review.
-`bench/pgo-workload.sh` trains on the real workload rather than the
-Makefile's mix of `-bench`, an exact endgame solve and book autoplay.
+PGO is the largest single win measured and needs no code review. In the
+midgame corner it is -4.9% on top of the source changes (-12.72% cumulative at
+`-d 32`). In the clamped corner it brings the final build to -7.91% (range -5.8
+to -9.6) at `-d 39`. `bench/pgo-workload.sh` trains on both shapes of the real
+workload rather than on the Makefile's mix of `-bench`, an exact endgame solve
+and book autoplay. Its endgame shape runs first and is weighted heaviest
+(fforum-20-39 and fforum-1-19), followed by `bench-midgame.obf` at `-d 22`.
 
 Two routes, and the cheap one probably suffices:
 
 * **Native on the Rock.** Run `bench/pgo-workload.sh armv8-a+crc` there.
   Strictly the most accurate, because it profiles every function including the
   NEON-only ones. Slow: the training run is a search, and the Rock is perhaps
-  5-8x slower than the dev box, so lower `-d` in the script if needed (the
-  script already trains at `-d 22` purely for speed; the code paths exercised
-  are the same ones).
+  5-8x slower than the dev box. The endgame runs are fixed-cost exact
+  solves. If time is short, lower the midgame run's `-d 22`: it is set that low
+  purely for speed, and it exercises the same code paths.
 * **Train on x86, build on ARM — verified to work.** A clang profile records
   branch and call frequencies keyed by function, and this search is
   deterministic: node counts are bit-identical between the x86 and ARM builds,
@@ -102,6 +116,11 @@ Two routes, and the cheap one probably suffices:
 
   Requires the same source tree and the same clang major version on both
   sides, or the mismatch count will climb.
+
+  Caveat: the 6/833 and 355/749 figures were measured (`7f07d60`) before
+  `bench/pgo-workload.sh` gained its endgame training runs (`001fc77`), and
+  before solve_5/solve_6 existed. Re-measure them with the current script
+  before relying on them.
 
 ## Deferred optimisations
 
