@@ -84,15 +84,26 @@ score`; all files report zero.
 
 | file | result | nodes |
 |---|---|---|
-| `fforum-1-19.obf` | clean | 2230985 |
-| `fforum-20-39.obf` | clean | 107413861 |
-| `fforum-40-59.obf` | see below | |
-| `fforum-60-79.obf` | see below | |
+| `fforum-1-19.obf` `-n 1` | clean | 2230985 |
+| `fforum-1-19.obf` `-n 4` | clean | 2700802 |
+| `fforum-20-39.obf` `-n 1` | clean | 107413861 |
+| `fforum-40-59.obf` `-n 1` | clean | 24674863584 |
+| `fforum-60-79.obf` `-n 4` | clean | 783006190157 |
+| `count games 8` / `count positions 8` | 455221 / 67245, unchanged | |
+
+Also clean under the `-O0 -g -DDEBUG` build with asserts live, which is the
+build that catches parity and node-accounting errors in `endgame.c` that the
+optimised build swallows.
 
 ## Where the time goes
 
-1 kHz sampling profile (`bench/sampler.c`) of the real workload, share of
-total samples:
+**In the midgame corner only** -- see the headline: in the clamped corner the
+endgame solver is 66% of nodes and this table does not describe it.
+
+Sampling profile (`bench/sampler.c`), share of total samples. Note the
+sampler's `ITIMER_PROF` actually fires at 250-258 Hz on this kernel, not the
+1 kHz requested; `bench/sampler-hr.c` uses a `CLOCK_MONOTONIC` POSIX timer
+instead and reaches 5-20 kHz, agreeing with these figures within 0.8 points.
 
 | symbol | baseline | after |
 |---|---|---|
@@ -110,20 +121,36 @@ total samples:
 
 Two things worth reading off this:
 
-* **~72-74% of the workload is the leaf evaluator.** At these depths the tree
-  is dominated by its bottom three plies. Anything that is not the eval or the
-  shallow search is rounding error, which is why the endgame solver and
-  `count_last_flip` (together under 1.5%) are not worth tuning for this load
-  however attractive the ARM variants look.
+* **~72-74% of the *midgame corner* is the leaf evaluator**, whose tree is
+  dominated by its bottom three plies. This is what made the endgame solver
+  and `count_last_flip` look like rounding error -- a conclusion that holds
+  only in this corner and is flatly wrong in the clamped one, where the
+  solver is 66% of nodes and `solve_2` alone is 31% of samples.
 * Shares are of a *smaller* total afterwards, so the eval's share rising means
   everything around it shrank.
 
 `eval_sum` is 47 scattered 2-byte loads into `EVAL_WEIGHT[ply][player]`, a
 452 KB region per ply per colour (52.7 MB over all 61 plies and both colours,
-unpacked at load time from the 13.3 MB `eval.dat`). On this EPYC those mostly
-hit cache. On an A53 with 512 KB of L2 shared between four cores they will
-not, so **the leaf eval is expected to be an even larger share of the ARM
-profile** than it is here.
+unpacked at load time from the 13.3 MB `eval.dat`).
+
+**It is not cache-bound, which was the opposite of my initial assumption.**
+Three instruments agree. Trace-driven simulation over 91.2 M real weight
+accesses captured from a live search: **44.8 of the 47 loads hit L1**, 1.9 hit
+L2, 0.04-0.33 reach DRAM per evaluation, and L3 size is irrelevant (4 MB is
+indistinguishable from 16 MB). A replay microbenchmark with the table aliased
+over one memfd window, so the instruction and address stream is bit-identical:
+real minus L1-resident is 4.0-6.0 ns/eval, and **a 512 KB-resident table is
+within 0.8 ns of an L1-resident one** -- so the A53's 512 KB L2 is ample, not
+the problem. 2 MB huge pages make no difference. A paired in-situ probe inside
+the real search gives a median 3.44 ns/call.
+
+So **1-6 ns of `eval_sum`'s 22.6 ns is memory**, central estimate ~3.5% of
+total runtime. The rest is load-port throughput: 141 instructions of which 94
+are loads, a 47-cycle floor at Zen's 2 loads/cycle against ~84 cycles
+measured. **The lever is removing loads, not shrinking the table** -- and it
+matters more on an A53, which issues one load per cycle, making the same work
+a 94-cycle floor. The reason the 47 index loads are cheap is sibling reuse:
+~2.8 evaluations per `search_eval_1` call hit mostly the same weights.
 
 ## The changes
 
