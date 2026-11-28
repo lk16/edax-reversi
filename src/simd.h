@@ -80,4 +80,22 @@ typedef union {
 	#define vectorcall
 #endif
 
+/*
+ * Force inlining.
+ *
+ * `inline` is only a hint, and in the leaf evaluator the compiler declines it:
+ * a plain -O3 -flto build leaves six out-of-line call sites to eval_sum(), and
+ * a call in that loop spills the weight base pointers eval_leaf_begin() went to
+ * the trouble of hoisting, reloading them into argument registers once per
+ * move.  PGO does inline it, which is part of why PGO pays here -- but the ARM
+ * build should not have to be profiled to get this.
+ */
+#if defined(__GNUC__) || defined(__clang__)
+	#define ALWAYS_INLINE static inline __attribute__((always_inline))
+#elif defined(_MSC_VER)
+	#define ALWAYS_INLINE static __forceinline
+#else
+	#define ALWAYS_INLINE static inline
+#endif
+
 #endif /* EDAX_SIMD_H */

@@ -1110,7 +1110,7 @@ void eval_pass(Eval *eval)
  *               WEIGHT_OFFSET.
  * @param f      The position's 47 feature indices.
  */
-static inline int eval_sum(const int16_t *w0, const int16_t *w1, const int16_t *w2,
+ALWAYS_INLINE int eval_sum(const int16_t *w0, const int16_t *w1, const int16_t *w2,
 	const int16_t *w3, const int16_t *w4, const uint16_t *f)
 {
 	_Static_assert(EVAL_N_FEATURE == 47, "Update eval_sum when features change");
@@ -1245,7 +1245,7 @@ void eval_leaf_begin(const Eval *eval, EvalLeaf *leaf, const int n_empties)
  * @param leaf Invariants from eval_leaf_begin().
  * @param move Move to play.
  */
-int eval_leaf_score(const EvalLeaf *leaf, const Move *move)
+ALWAYS_INLINE int eval_leaf_score(const EvalLeaf *leaf, const Move *move)
 {
 	eval_features_after(leaf->out, leaf->in, leaf->player, move);
 

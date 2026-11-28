@@ -74,7 +74,7 @@ void eval_restore(Eval*);
 void eval_pass(Eval*);
 int eval_accumulate(const Eval*, const int);
 void eval_leaf_begin(const Eval*, EvalLeaf*, const int);
-int eval_leaf_score(const EvalLeaf*, const struct Move*);
+ALWAYS_INLINE int eval_leaf_score(const EvalLeaf*, const struct Move*);
 double eval_sigma(const int, const int, const int);
 
 #endif
