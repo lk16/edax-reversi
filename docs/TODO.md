@@ -48,15 +48,19 @@ cached, so these have to be baked into the image.
    profiler in `bench/` be checked against ground truth, and would settle the
    skid problem that made `bench/annotate.py` mislead us once already (see
    "Tried and rejected" in `docs/optimization-results.md`).
-3. **`qemu-user-static` + an aarch64 sysroot** — would let ARM code actually
-   *run*. Emulated timings are useless, but correctness is not, and there is a
-   real gap here: nothing in this work establishes that `MOVE_GENERATOR`
-   15/16/17, `COUNT_LAST_FLIP` 11/12, or the two disabled NEON stability
-   blocks in `board.c` compute correct answers — only that they compile. A
-   differential `-solve` run against the x86 reference would settle it. It
-   would also remove the glibc-header shim that `bench/check-aarch64.sh`
-   currently needs (see that script; there is no aarch64 sysroot, so the three
-   genuinely x86-specific headers are substituted).
+3. **`qemu-user-static` + an aarch64 sysroot** — **done, and the gap is closed.**
+   The image now has a real `aarch64-linux-gnu-gcc` cross toolchain (with a real
+   sysroot, no header shim needed) plus `qemu-aarch64`. Differential-tested
+   every previously-unverified ARM path against the x86 reference
+   (`fforum-1-19.obf`, `fforum-20-39.obf`, `-n 1 -l 60`, zero erroneous
+   moves/scores required): `MOVE_GENERATOR` 1/2/14/15/16/17, `COUNT_LAST_FLIP`
+   1/2/3/11/12, and both disabled NEON blocks in `board.c` (`get_stable_edge`,
+   `get_full_lines`). **All of them produce node counts identical to x86**
+   (2230985 and 107413861) **with zero erroneous moves or scores.** See
+   `docs/optimization-results.md` for the full table. `bench/check-aarch64.sh`'s
+   glibc-header shim is now redundant for this purpose (real link-and-run beats
+   compile-to-object) but is left in place since it is still a valid lighter-weight
+   check and nothing asked for its removal.
 4. **`gdb`** — low priority for performance work, but worth having the moment a
    wrong-score bug appears, which is exactly when it is most annoying not to
    have it.
@@ -66,9 +70,79 @@ and Cortex-A72 pipelines (`llvm-mca -mtriple=aarch64 -mcpu=cortex-a53`,
 verified to report the correct dispatch width of 2 for the A53). This gives
 static, cycle-level scheduling analysis of ARM code from this x86 box, which
 is the best available substitute for running on the Rock. Worth pointing at
-the endgame solver first (`solve_2` alone is 31% of clamped-corner samples, and
-that corner is >90% of production CPU), then `eval_sum` and the
+the endgame solver first (`solve_2` alone is 24-31% of clamped-corner samples,
+and that corner is >90% of production CPU), then `eval_sum` and the
 `search_eval_1` move loop for the midgame corner.
+
+**Tried and not yet working:** extracting `solve_2`'s own disassembly from a
+`BUILD=profile` (`-O2 -fno-inline-functions`, no LTO) aarch64 object via
+`aarch64-linux-gnu-objdump` and feeding it to `llvm-mca` directly. The
+disassembly comes out fine, but its branch targets are raw hex addresses
+(`b.eq 2eec4`), not reassemblable labels, so `llvm-mca` can't take it as-is.
+Either patch the targets into local labels (`sed` can do it: the targets are
+exactly the hex numbers that also appear as `<addr>:` lines in the same
+listing) or — better — lift `solve_1`/`solve_2` into a standalone freestanding
+TU the way `docs/arm-tuning.md`'s "Verifying in the sandbox" section 2 does
+for the NEON flip generators, so the compiler controls real basic blocks
+instead of us reverse-engineering them from a listing. Next session: do that
+lift, then run `llvm-mca -mtriple=aarch64 -mcpu=cortex-a53` (and `-a72`) on it
+and compare against an x86 Zen `-mcpu=` model of the same function to see
+whether the clamped corner's low IPC (measured 1.47 on x86 Zen, against ~2.0
+in the midgame corner — see "The clamped corner's own profile" in
+`docs/optimization-results.md`) is a latency-chain property of
+`flip()`/`count_last_flip()` that transfers to ARM, or an x86-specific
+scheduling artifact.
+
+## Upstream's node-count and per-node regressions: both are one commit
+
+Bisected the 101 commits `00f132f..786421f` (production vs current `master`)
+on the node count of `bench-midgame.obf` at `-d 14` (expect 8326687 vs
+8431422) and `-d 18` (25338342 vs 25533181), gcc, x86 (node counts are
+ARM-identical, so this is checkable here). Full details, including the
+per-function statistics breakdown and the per-node x86 timing, are in
+`docs/optimization-results.md`. Headline:
+
+* **The entire node-count change is in one commit**, `4bd04dc` ("version
+  4.6"), Richard Delorme's own squashed 4.5->4.6 release — a single-parent,
+  non-merge commit with no finer history available anywhere in this
+  repository. All 100 commits after it (`4bd04dc..786421f` inclusive) report
+  **exactly** 8431422 nodes at `-d 14` — confirmed by building and running
+  *every one* of them, not just bisecting, so this is stronger than a bisect
+  result. `git bisect` cannot subdivide `4bd04dc` any further; it is a
+  wholesale rewrite of the entire search core (every `#if`-free line of
+  `endgame.c`, `hash.c/h`, `midgame.c`, `move.c/h`, `root.c`, `search.c/h`,
+  `settings.h`, `ybwc.c` changed), not an isolated bug — flagging it as
+  deliberate upstream work, not reverting it.
+* **The x86 per-node slowdown is real and also fully inside `4bd04dc`.**
+  `race.sh -d 26 -r 3 -c "0 1 2 3"` with a duplicate baseline lane: production
+  does ~18.6-18.7 Mnodes/s, `4bd04dc` and `786421f` both do ~18.2-18.3
+  Mnodes/s (≈2.6-2.9% fewer nodes/s), and `4bd04dc` vs `786421f` are
+  statistically indistinguishable from each other. So on x86 this is *not*
+  purely an ARM artifact, though the ARM background numbers (A72 +13.6% time
+  for +6% nodes ⇒ roughly +7% per-node; A53 +9.2% for +6% ⇒ roughly +3%)
+  suggest there may still be an ARM-specific component on top of this
+  portable one, particularly on the A72.
+* **Ruled out:** the disabled `#if 0 && USE_AVX2` gather path in
+  `eval_accumulate` is not the cause. Re-enabling it (it needs a one-line
+  `static const` → `const` fix to even compile under gcc or clang, same
+  "not a constant expression" issue noted elsewhere in this file) and racing
+  it against the scalar path on this sandbox's host CPU (AMD EPYC, family
+  23 = Zen/Zen2, *not* the Zen3 the author tested on) made it **10.6%
+  slower**, not faster — confirming the author's own "slower on zen3" code
+  comment generalises to this Zen generation too. Correctly disabled; not a
+  regression.
+* **Likely locus, not proven:** `perf stat` on production vs `786421f` at
+  `-d 26` shows master doing ~19.5% *fewer* instructions per node but with
+  IPC down ~22% and L1-dcache-misses and branch-misses both *flat or better*
+  per node — i.e. not a cache or branch-prediction regression, but something
+  latency/dependency-chain shaped. The leading suspect is `search_eval_1`'s
+  conversion from building an independent local `Eval` copy per candidate
+  move (old) to mutating-and-restoring the shared `search->eval` in place
+  (`eval_update`/`eval_accumulate`/`eval_restore`, new), which serialises
+  what used to be independent per-move work. Not confirmed with a minimal
+  repro inside the time available — next session, construct one (patch just
+  that loop to use an independent local copy again, keeping everything else
+  on the new API, and re-race) before trusting this story further.
 
 ## PGO on the Rock
 

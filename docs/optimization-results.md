@@ -244,6 +244,149 @@ mismatches.
   `echo always > /sys/kernel/mm/transparent_hugepage/enabled` first — it needs
   no code change. See `docs/arm-tuning.md`.
 
+## Upstream regression: `00f132f` (production) to `786421f` (`master`)
+
+Production (`00f132f`, 2024-09-01) is 6% fewer nodes and faster per node than
+current upstream `master` (`786421f`). Bisected on x86 (node counts are
+ARM-identical) with gcc, using `bench-midgame.obf`. Older commits in the range
+use the pre-4.6 Makefile (`COMP=gcc ARCH=x64`); `4bd04dc` onward uses the
+current one (`CC=gcc ARCH=x86-64-v3`).
+
+**Node count.** `-d 14`: 8326687 (production) vs 8431422 (master); `-d 18`:
+25338342 vs 25533181; `-d 26`: 1038204395 vs 1100240321 (+6.0%, matches the
+quoted "6% more nodes" exactly). Built and ran *every one* of the 101 commits
+`00f132f..786421f` at `-d 14` — not just a bisect, a full enumeration, which
+is strictly stronger evidence. Result: `4bd04dc` ("version 4.6") already
+reports the full 8431422, and all 100 commits after it report exactly the
+same value. `4bd04dc` has a single parent (`00f132f`) and no finer history
+exists on any ref in this repository, so `git bisect` is already at its floor
+resolution: **the entire node-count change is contained in one commit**, a
+wholesale author rewrite of the search core (`endgame.c`, `hash.c/h`,
+`midgame.c`, `move.c/h`, `root.c`, `search.c/h`, `settings.h`, `ybwc.c` —
+2003 insertions / 2376 deletions in just those 11 files, plus a full
+`unsigned char`/`vboard_flip`/`V2DI`-style API retype to `uint8_t`/
+`board_get_move`/`Move` everywhere else). This is clearly deliberate upstream
+work, not an accidental one-line slip — not reverting it, flagging it.
+
+Enabled the normally-compiled-out `SEARCH_STATS` instrumentation
+(`src/stats.h`: change `#define SEARCH_STATS(x)` to `#define SEARCH_STATS(x) x`)
+in both `00f132f` and `4bd04dc` to see *where* the extra nodes are, since
+`statistics_print()` already breaks nodes down by calling function:
+
+| function | `-d 14` old → new | Δ | `-d 26` old → new | Δ |
+|---|---:|---:|---:|---:|
+| `PVS_root` | 214 → 214 | 0% | 534 → 524 | -1.9% |
+| `PVS_midgame` | 29894 → 29942 | +0.16% | 116009 → 118703 | +2.32% |
+| `NWS_midgame` | 266875 → 267053 | +0.07% | 28489703 → 14012783 | -50.8% |
+| `PVS_shallow` | 0 → 0 | - | 51805 → 81481 | +57.3% |
+| `NWS_shallow` | 0 → 0 | - | 3910391 → 16190058 | +313.9% |
+| `search_eval_2` | 330240 → 334972 | +1.43% | 44710852 → 47763954 | +6.83% |
+| `search_eval_1` | 1417241 → 1437042 | +1.40% | 194359849 → 206062062 | +6.02% |
+| `search_eval_0` | 164354 → 164418 | +0.04% | 13053467 → 13862319 | +6.20% |
+| `NWS_endgame` (+split) | 0 | - | 498672 → 44631 + 1109711 (`NWS_local_endgame`) + 2918026 (`NWS_shallow_endgame`) = 4072368 | +716.8% |
+
+At `-d 14` (pure midgame, the endgame solver is never entered) the increase is
+small and concentrated almost entirely in the depth-1/depth-2 leaf evaluator
+(`search_eval_1`/`search_eval_2` in `midgame.c`, +1.4%) while the internal
+midgame search (`PVS`/`NWS_midgame`) is nearly flat (+0.07-0.16%). At `-d 26`
+the picture is dominated by a large reshuffling between `NWS_midgame` and
+`NWS_shallow`/the split endgame-entry functions rather than a uniform
+increase — `NWS_shallow`'s dispatch threshold (`depth <= 3`) is textually
+unchanged between the two versions, so this is a structural effect of the
+rewrite, not a simple threshold tweak, and was not fully re-derived within
+budget. **Leading suspect, not proven:** `search_eval_1`'s own alpha/beta
+handling changed from an explicit `alphathres` fail-low comparison against
+`alpha` (pre-negation convention, used with the old independent-per-move
+`Eval Ev` local copy) to a `bestscore >= beta` fail-high break (standard
+negamax, used with the new in-place `eval_update`/`eval_accumulate`/
+`eval_restore` on the shared `search->eval`). Whether these two cutoff
+conventions are pruning-equivalent was not conclusively settled — the
+proportional evidence above (leaf layer growing 10x faster than its caller at
+`-d 14`) makes it the leading suspect, not a confirmed cause.
+
+**Per-node speed on x86.** `race.sh -d 26 -r 3 -c "0 1 2 3"`, duplicate
+baseline lane, pinned:
+
+| binary | best (3 reps) | nodes | vs ref |
+|---|---:|---:|---:|
+| `lEdax-prod-A` (00f132f) | 55.511 s | 1038204395 | +0.00% |
+| `lEdax-prod-B` (00f132f, dup) | 55.763 s | 1038204395 | +0.45% |
+| `lEdax-v46` (4bd04dc) | 60.656 s | 1104506370 | +9.27% |
+| `lEdax-master` (786421f) | 60.240 s | 1100240321 | +8.52% |
+
+nodes/s: ~18.6-18.7 M (production) vs ~18.2-18.3 M (`4bd04dc`/`786421f`) — a
+real ≈2.6-2.9% *per-node* slowdown that **does show up on x86**, not only on
+the ARM background numbers, and it tracks `4bd04dc` exactly the same way the
+node count does (`v46` and `master` are statistically indistinguishable from
+each other here). So this portion of the "also slower per node" effect in the
+background table is portable, not ARM-specific; whether there is an
+*additional* ARM-specific component on top of it is open (the ARM numbers —
+A72 +13.6% time for +6% nodes implies ≈+7% per-node; A53 +9.2% for +6% implies
+≈+3% — bracket the x86 figure without pinning it down; A72 shows the larger
+gap despite being the out-of-order core, which is not what a naive
+register-pressure story would predict, so no ARM-specific explanation is
+offered here beyond "measure it").
+
+**Ruled out:** the disabled `#if 0 && USE_SIMD && defined(__AVX2__)` gather
+path in `eval_accumulate` (`src/eval.c`) is not the explanation. It needed a
+one-line `static const __m256i o[]` → `const __m256i o[]` fix to even compile
+(the `_mm256_set_epi32` initialiser is "not a constant expression" under both
+clang and gcc — same defect class already on file in `docs/TODO.md` under
+`COUNT_LAST_FLIP=11`, just not previously reproduced under gcc). Re-enabled
+and raced against the scalar path on this sandbox's host (AMD EPYC, cpu
+family 23 = Zen/Zen2, not the Zen3 the author benchmarked on): the gather path
+was **10.6% slower**, not faster, on this CPU too — generalising the
+`eval_accumulate` comment ("the vectorised version is ~10% slower than the
+standard version below on zen3, so I ... disabled it") beyond Zen3. Correctly
+disabled; not a regression; reverted the local test.
+
+**Likely locus for the per-node effect, not proven:** `perf stat -e
+cycles,instructions,branches,branch-misses,L1-dcache-load-misses,L1-dcache-loads`
+on production vs `master` at `-d 26`:
+
+| | production | master | Δ |
+|---|---:|---:|---:|
+| cycles/node | 186.8 | 193.5 | +3.6% |
+| instructions/node | 373.0 | 300.4 | -19.5% |
+| IPC | 1.996 | 1.553 | -22.2% |
+| L1-dcache-load-misses/node | 7.56 | 6.99 | -7.6% |
+| branch-misses/node | 1.56 | 1.47 | -5.4% |
+
+Master does *fewer* instructions, *fewer* L1 misses and *fewer* branch
+mispredicts per node, yet ends up with *worse* IPC and more cycles/node — not
+a cache or branch-prediction regression, something latency/dependency-chain
+shaped. Did not construct a minimal repro to confirm within budget; the
+candidate (same `search_eval_1` in-place-mutation-and-restore conversion noted
+above, which turns what used to be independent per-move work into a serial
+read-modify-restore chain on the shared `search->eval`) is recorded in
+`docs/TODO.md` as the next thing to try, not as settled.
+
+## ARM code-path correctness (aarch64 cross + qemu, now possible)
+
+The sandbox image now has a real `aarch64-linux-gnu-gcc` cross toolchain (real
+sysroot, no glibc-header shim needed — see `docs/arm-tuning.md` for the shim
+this superseded) and `qemu-aarch64`. This closes the gap that document left
+open: every previously "compiles but unverified" ARM path is now
+differentially tested — built for `armv8-a+crc`, run under
+`qemu-aarch64 -L /usr/aarch64-linux-gnu`, and compared against the x86
+reference on `fforum-1-19.obf` and `fforum-20-39.obf` (`-n 1 -l 60`, exact
+solves, so node counts and the "erroneous move/score" self-check are both
+meaningful).
+
+| variant | values tested | result |
+|---|---|---|
+| `MOVE_GENERATOR` | 1 (KINDERGARTEN), 2 (ROXANE), 14 (NEON_BITSCAN, default), 15 (NEON_LZCNT), 16 (NEON_PPFILL), 17 (NEON_RBIT) | all 6: nodes identical to x86 (2230985 / 107413861), 0 erroneous moves/scores |
+| `COUNT_LAST_FLIP` | 1 (KINDERGARTEN, default), 2 (CARRY_64), 3 (PLAIN), 11 (NEON), 12 (NEON_VADDVQ) | all 5: identical, 0 erroneous. Includes 11, previously broken on upstream (see the `count_last_flip_neon.c` fix below) and already fixed on this branch (`e61db23`) |
+| NEON stability blocks, `board.c` | `get_stable_edge` (line ~1128) and `get_full_lines` (line ~1209), both `#elif 0 && USE_SIMD && defined(__ARM_NEON)` | both: identical, 0 erroneous |
+
+All 11 `MOVE_GENERATOR`/`COUNT_LAST_FLIP` variants and both NEON stability
+blocks are now **verified correct on real aarch64**, not just "compiles". Note
+`get_stable_edge`'s NEON block carries the author's own in-code comment
+("slower than standard version") — it was already not expected to be a speed
+win, only unverified for correctness, which is now settled; `get_full_lines`'s
+block carries no such caveat and remains an open speed question for the Rock
+(qemu timings are meaningless, per `docs/arm-tuning.md`).
+
 ## Not done, worth considering
 
 * **Bucket-aligned hash indexing** (`hash_code & hash_mask & ~3ull`): makes a
@@ -260,11 +403,71 @@ mismatches.
   happens after a possible `search_adjust_time()`, so reusing the first
   timestamp changes which value is compared against a freshly-raised
   `time.extra`. With 97% of probes already gone the remaining gain is noise.
-* **The leaf eval itself**, which is still ~74% of the workload and where any
-  further large win has to come from. `eval_sum`'s 47 loads are irreducible
-  without changing the evaluation function; the lever is the *footprint*. The
-  weights are unpacked 4x at load time (13.3 MB on disk -> 52.7 MB resident)
-  to avoid computing a symmetry-folded index. Re-folding would quarter the
-  footprint but add a dependent load per feature, which is the wrong trade on
-  an in-order A53 — unless the cache-miss saving outweighs it, which only a
-  Rock can say.
+* **The leaf eval itself, in the midgame corner only.** Stale as written: it
+  used to say this was ~74% of "the workload", but that is true only of the
+  unclamped midgame corner (see the headline above) — in the clamped corner
+  the endgame solver is 66% of nodes and the evaluator is largely bypassed, so
+  this item is not where the clamped corner's further gains have to come from
+  (see "The clamped corner's own profile" below for where those are). Within
+  the midgame corner, `eval_sum`'s 47 loads are still irreducible without
+  changing the evaluation function; the lever is the *footprint*. The weights
+  are unpacked 4x at load time (13.3 MB on disk -> 52.7 MB resident) to avoid
+  computing a symmetry-folded index. Re-folding would quarter the footprint
+  but add a dependent load per feature, which is the wrong trade on an
+  in-order A53 — unless the cache-miss saving outweighs it, which only a Rock
+  can say.
+
+## The clamped corner's own profile
+
+Everything above was measured on the midgame corner. This is the first
+profile of the *clamped* corner itself (`bench-high.obf`, one 30-disc
+position, `-d 39`, current `box-config` build, `perf record`/`perf stat`,
+x86). Sample share (`perf report`, 45 s capture, 180 K samples):
+
+| symbol | share |
+|---|---:|
+| `search_eval_1` | 27.2% |
+| `solve_2` | 24.3% |
+| `solve_3` | 5.9% |
+| `solve_5` | 4.4% |
+| `solve_4` | 4.4% |
+| `search_update_shallow` | 3.7% |
+| `hash_get` | 3.0% |
+| `NWS_local_endgame` | 3.0% |
+| `search_get_movelist` | 3.0% |
+| `get_moves_and_potential` | 3.0% |
+| `NWS_shallow_endgame` | 2.8% |
+| `search_eval_2` | 2.8% |
+| `movelist_evaluate_fast` | 2.5% |
+| `get_moves_avx2` | 2.5% |
+| `get_stable_discs` | 1.7% |
+| `NWS_shallow` | 1.6% |
+
+Two things worth reading off this:
+
+* **Confirms `solve_2` as the single hottest leaf** (24.3%, close to the
+  31% figure this document's "Sandbox tooling" section quoted from an earlier
+  estimate), matching `docs/TODO.md`'s prioritisation.
+* **IPC is 1.47 here, against ~2.0 in the midgame corner** (measured on the
+  same host). The endgame solver's divide-and-conquer (`solve_2`..`solve_6`)
+  is branchier and more dependency-chained than the midgame leaf evaluator's
+  wide independent-load pattern — expected, now measured.
+* **Not more cache-bound.** `perf stat`: L1-dcache-load-miss rate 4.66%
+  (2640076932 / 56643787213), essentially identical to the midgame corner's
+  independently-measured ~4.7%. So the "not cache-bound" finding above
+  extends to the endgame solver too — `NEIGHBOUR`/`QUADRANT_ID`/`SQUARE_VALUE`
+  and the small endgame tables are evidently L1-resident in practice. This
+  rules out hash-bucket-alignment-style cache work as a lever specific to
+  *this* corner (it may still help via better tree-wide TT hit rates, which
+  is a different mechanism).
+* **Examined and rejected:** moving `search_get_movelist()` in
+  `NWS_endgame`/`NWS_local_endgame` to after the transposition-cutoff check,
+  to skip move generation on a TT hit. Invalid — the TT-cutoff attempt is
+  itself gated on `movelist.n_moves > 1`, so the movelist has to be computed
+  first to know whether to even attempt the cutoff. No safe reordering here.
+* No source change was made from this profile within the time available: the
+  low IPC looks like it is in the `flip()`/`count_last_flip()` dependency
+  chain inside `solve_2`-`solve_6` themselves, which needs instruction-level
+  (`llvm-mca`) or exact (`callgrind`) attribution to pin down safely — see
+  `docs/TODO.md`'s "tried and not yet working" note on extracting `solve_2`
+  cleanly for `llvm-mca`.
