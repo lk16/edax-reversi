@@ -59,6 +59,10 @@ int search_eval_1(Search *search, const int alpha, int beta)
 	EvalLeaf leaf;
 	Move move;
 	int x, score, bestscore;
+	// The leaf node counter is accumulated in a local and flushed once, rather
+	// than read-modify-written in memory once per move: nothing in the loop
+	// body reads the node count, so the total stored is the same.
+	int64_t n_eval_nodes = 0;
 
 
 	SEARCH_STATS(++statistics.n_search_eval_1);
@@ -71,8 +75,11 @@ int search_eval_1(Search *search, const int alpha, int beta)
 		foreach_empty (x, search->empties) {
 			if (moves & x_to_bit(x)) {
 				board_get_move(board, x, &move);
-				if (move_wipeout(&move, board)) return SCORE_MAX;
-				SEARCH_UPDATE_EVAL_NODES(search->n_nodes);
+				if (move_wipeout(&move, board)) {
+					search->n_nodes += n_eval_nodes;
+					return SCORE_MAX;
+				}
+				SEARCH_UPDATE_EVAL_NODES(n_eval_nodes);
 					score = -eval_leaf_score(&leaf, &move);
 
 				if (score > bestscore) {
@@ -81,6 +88,7 @@ int search_eval_1(Search *search, const int alpha, int beta)
 				}
 			}
 		}
+		search->n_nodes += n_eval_nodes;
 		if (bestscore <= EVAL_MIN) bestscore = EVAL_MIN;
 		else if (bestscore >= EVAL_MAX) bestscore = EVAL_MAX;
 	} else {

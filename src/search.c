@@ -1152,6 +1152,10 @@ bool search_ETC_NWS(Search *search, MoveList *movelist, uint64_t hash_code, cons
 		HashTable *hash_table = &search->hash_table;
 		const int etc_depth = depth - 1;
 		const int beta = alpha + 1;
+		// Accumulated locally and flushed on every exit: nothing in the loop
+		// reads the node count (the stores below use a hardcoded cost of 0),
+		// so the total is the same.
+		int64_t n_etc_nodes = 0;
 
 
 		CUTOFF_STATS(++statistics.n_etc_try;)
@@ -1159,7 +1163,7 @@ bool search_ETC_NWS(Search *search, MoveList *movelist, uint64_t hash_code, cons
 			// TODO: existing function ?
 			next.opponent = search->board.player ^ (move->flipped | x_to_bit(move->x));
 			next.player = search->board.opponent ^ move->flipped;
-			SEARCH_UPDATE_ALL_NODES(search->n_nodes);
+			SEARCH_UPDATE_ALL_NODES(n_etc_nodes);
 
 			if (USE_SC && alpha <= -NWS_STABILITY_THRESHOLD[search->n_empties]) {
 				*score = 2 * get_stability(next.opponent, next.player) - SCORE_MAX;
@@ -1168,6 +1172,7 @@ bool search_ETC_NWS(Search *search, MoveList *movelist, uint64_t hash_code, cons
 					store_set(&store,  alpha, beta, *score, move->x);
 					hash_store(hash_table, &search->board, hash_code, &store);
 					CUTOFF_STATS(++statistics.n_esc_high_cutoff;)
+					search->n_nodes += n_etc_nodes;
 					return true;
 				}
 			}
@@ -1180,10 +1185,12 @@ bool search_ETC_NWS(Search *search, MoveList *movelist, uint64_t hash_code, cons
 					store_set(&store,  alpha, beta, *score, move->x);
 					hash_store(hash_table, &search->board, hash_code, &store);
 					CUTOFF_STATS(++statistics.n_etc_high_cutoff;)
+					search->n_nodes += n_etc_nodes;
 					return true;
 				}
 			}
 		}
+		search->n_nodes += n_etc_nodes;
 	}
 
 	return false;
