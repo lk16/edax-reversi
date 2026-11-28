@@ -502,6 +502,91 @@ static int solve_5(const uint64_t player, const uint64_t opponent, const int alp
 }
 
 /**
+ * @brief Get the final score at 6 empties.
+ *
+ * Get the final score, when 6 empty squares remain (max stage).
+ *
+ * Same idea as solve_5: 6 empties is the top of the range that
+ * NWS_shallow_endgame covers (DEPTH_TO_SHALLOW_SEARCH), i.e. the range with no
+ * move list and no hash table, so there is nothing left in the generic path
+ * that is worth keeping and the whole position fits in registers.  Above this,
+ * at 7 empties, NWS_local_endgame does use a move list and a thread-local
+ * transposition table, and specialising that would change the search rather
+ * than just speed it up.
+ *
+ * Move enumeration order is identical to NWS_shallow_endgame's.  At 6 empties
+ * parity may be 0 or 15, where NWS_shallow_endgame uses plain foreach_empty;
+ * the two passes below reproduce that too, since parity == 0 makes every square
+ * even (pass 1 matches nothing, pass 0 takes them all in list order) and
+ * parity == 15 makes every square odd (pass 1 takes them all in list order).
+ *
+ * @param player    player's discs.
+ * @param opponent  opponent's discs.
+ * @param alpha     Alpha bound (beta = alpha + 1).
+ * @param x1..x6    The six empty squares, in SquareList order.
+ * @param parity    Hole parity of the position.
+ * @param n_nodes   Node counter.
+ * @return The final score, as a disc difference, from the player's side.
+ */
+static int solve_6(const uint64_t player, const uint64_t opponent, const int alpha,
+	const int x1, const int x2, const int x3, const int x4, const int x5, const int x6,
+	const int parity, int64_t *n_nodes)
+{
+	uint64_t flipped;
+	int score, bestscore;
+	int pass;
+	const int beta = alpha + 1;
+
+	assert(bit_count(~(player | opponent)) == 6);
+
+	SEARCH_STATS(++statistics.n_solve_6);
+	SEARCH_UPDATE_INTERNAL_NODES(*n_nodes);
+
+	// stability cutoff (the value form of search_SC_NWS at 6 empties)
+	if (USE_SC && alpha >= NWS_STABILITY_THRESHOLD[6]) {
+		CUTOFF_STATS(++statistics.n_stability_try;)
+		score = SCORE_MAX - 2 * get_stability(opponent, player);
+		if (score <= alpha) {
+			CUTOFF_STATS(++statistics.n_stability_low_cutoff;)
+			return score;
+		}
+	}
+
+	bestscore = -SCORE_INF;
+
+	#define SOLVE_6_TRY(x, a, b, c, d, e) \
+		if ((((parity & QUADRANT_ID[x]) != 0) == pass) \
+		 && (NEIGHBOUR[x] & opponent) && (flipped = flip(x, player, opponent))) { \
+			score = -solve_5(opponent ^ flipped, player ^ (flipped | x_to_bit(x)), \
+				-beta, a, b, c, d, e, parity ^ QUADRANT_ID[x], n_nodes); \
+			if (score >= beta) return score; \
+			else if (score > bestscore) bestscore = score; \
+		}
+
+	for (pass = 1; pass >= 0; --pass) {
+		SOLVE_6_TRY(x1, x2, x3, x4, x5, x6)
+		SOLVE_6_TRY(x2, x1, x3, x4, x5, x6)
+		SOLVE_6_TRY(x3, x1, x2, x4, x5, x6)
+		SOLVE_6_TRY(x4, x1, x2, x3, x5, x6)
+		SOLVE_6_TRY(x5, x1, x2, x3, x4, x6)
+		SOLVE_6_TRY(x6, x1, x2, x3, x4, x5)
+	}
+	#undef SOLVE_6_TRY
+
+	// no move
+	if (bestscore == -SCORE_INF) {
+		if (can_move(opponent, player)) { // pass
+			bestscore = -solve_6(opponent, player, -beta, x1, x2, x3, x4, x5, x6, parity, n_nodes);
+		} else { // gameover
+			bestscore = solve(player, 6);
+		}
+	}
+
+ 	assert(SCORE_MIN <= bestscore && bestscore <= SCORE_MAX);
+	return bestscore;
+}
+
+/**
  * @brief Get the final score, when 4 empty squares remain (min stage).
  *
  * @param search Search position.
@@ -545,6 +630,29 @@ static int search_solve_5(Search *search, const int alpha)
 }
 
 /**
+ * @brief Get the final score, when 6 empty squares remain (max stage).
+ *
+ * @param search Search position.
+ * @param alpha Alpha bound.
+ * @return The final score, as a disc difference.
+ */
+static int search_solve_6(Search *search, const int alpha)
+{
+	const SquareList *empties = search->empties;
+	const int x1 = empties[NOMOVE].next;
+	const int x2 = empties[x1].next;
+	const int x3 = empties[x2].next;
+	const int x4 = empties[x3].next;
+	const int x5 = empties[x4].next;
+	const int x6 = empties[x5].next;
+
+	assert(search->n_empties == 6);
+
+	return solve_6(search->board.player, search->board.opponent, alpha,
+		x1, x2, x3, x4, x5, x6, search->parity, &search->n_nodes);
+}
+
+/**
  * @brief  Evaluate a position using a shallow NWS.
  *
  * This function is used when there are few empty squares on the board. Here,
@@ -567,6 +675,10 @@ static int NWS_shallow_endgame(Search *search, const int alpha)
 	assert(SCORE_MIN <= alpha && alpha <= SCORE_MAX);
 	assert(0 <= search->n_empties && search->n_empties <= DEPTH_TO_SHALLOW_SEARCH);
 
+	// 5 and 6 empties have their own register-only solvers; everything this
+	// function is still reached with is 4 or fewer empties, from the rare
+	// direct entry at the very end of the iterative deepening loop.
+	if (search->n_empties == 6) return search_solve_6(search, alpha);
 	if (search->n_empties == 5) return search_solve_5(search, alpha);
 
 	SEARCH_STATS(++statistics.n_NWS_shallow_endgame);
@@ -581,7 +693,6 @@ static int NWS_shallow_endgame(Search *search, const int alpha)
 			if ((NEIGHBOUR[x] & board->opponent) && board_get_move(board, x, &move)) {
 				search_update_endgame(search, &move);
 					if (search->n_empties == 4) score = search_solve_4(search, alpha);
-					else if (search->n_empties == 5) score = -search_solve_5(search, -beta);
 					else score = -NWS_shallow_endgame(search, -beta);
 				search_restore_endgame(search, &move);
 				if (score >= beta) return score;
@@ -593,7 +704,6 @@ static int NWS_shallow_endgame(Search *search, const int alpha)
 			if ((NEIGHBOUR[x] & board->opponent) && board_get_move(board, x, &move)) {
 				search_update_endgame(search, &move);
 					if (search->n_empties == 4) score = search_solve_4(search, alpha);
-					else if (search->n_empties == 5) score = -search_solve_5(search, -beta);
 					else score = -NWS_shallow_endgame(search, -beta);
 				search_restore_endgame(search, &move);
 				if (score >= beta) return score;
@@ -605,7 +715,6 @@ static int NWS_shallow_endgame(Search *search, const int alpha)
 			if ((NEIGHBOUR[x] & board->opponent) && board_get_move(board, x, &move)) {
 				search_update_endgame(search, &move);
 					if (search->n_empties == 4) score = search_solve_4(search, alpha);
-					else if (search->n_empties == 5) score = -search_solve_5(search, -beta);
 					else score = -NWS_shallow_endgame(search, -beta);
 				search_restore_endgame(search, &move);
 				if (score >= beta) return score;
