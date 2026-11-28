@@ -446,10 +446,16 @@ void search_cleanup(Search *search)
  */
 void search_set_board(Search *search, const Board *board, const int player)
 {
+	Move *move;
+
 	search->player = player;
 	search->board = *board;
 	search_setup(search);
 	search_get_movelist(search, &search->movelist);
+	// The root movelist is the only one whose Move::cost is read (by
+	// movelist_sort_cost() in PVS_root()), and a root move handed to a slave
+	// task may come back without one, so it has to start from a known value.
+	foreach_move (move, &search->movelist) move->cost = 0;
 }
 
 /**
@@ -755,9 +761,13 @@ void search_get_movelist(const Search *search, MoveList *movelist)
 	uint64_t moves = board_get_moves(board);
 	int x;
 
+	// Move::cost is *not* initialized here. It is only ever read at the root,
+	// by movelist_sort_cost()/move_next_most_expensive() on search->movelist,
+	// and only PVS_root()/task_search() ever write it (both at height 0).
+	// search_set_board() clears it once for the root movelist; initializing it
+	// at every node of the tree was a store per legal move for nothing.
 	foreach_bit(x, moves) {
 		board_get_move(board, x, move);
-		move->cost = 0;
 		previous = previous->next = move;
 		++move;
 	}
@@ -875,6 +885,68 @@ void search_restore_pass_midgame(Search *search)
 	eval_pass(&search->eval);
 	assert(search->height > 0);
 	--search->height;
+}
+
+/**
+ * @brief Update the search state after a move, in a shallow search.
+ *
+ * Same as search_update_midgame() minus the search height / node type
+ * bookkeeping.  Both are only read above the shallow search:
+ *
+ *  - search->node_type[] is read by NWS_midgame() (for inc_sort_depth) and by
+ *    search_probcut() (to save & restore it); it is written by the explicit
+ *    PV_NODE assignments in PVS_midgame()/PVS_root() and by search_clone().
+ *  - search->height is read by NWS_midgame() (PV_HASH_HEIGHT), node_update()
+ *    and task_search() (height == 0), pv_debug() (height == 1) and
+ *    search_clone().
+ *
+ * None of those is reachable from search_eval_1(), search_eval_2(),
+ * NWS_shallow(), PVS_shallow() or movelist_evaluate(): the shallow search
+ * only ever calls itself, the leaf evaluators and search_solve*().  So inside
+ * a shallow subtree the two fields can be left frozen at the value the
+ * enclosing midgame node gave them.
+ *
+ * @param search  search.
+ * @param move    played move.
+ */
+void search_update_shallow(Search *search, const Move *move)
+{
+	search_swap_parity(search, move->x);
+	empty_remove(search->empties, move->x);
+	board_update(&search->board, move);
+	eval_update(&search->eval, move);
+	--search->n_empties;
+	assert(search->n_empties >= 0);
+}
+
+/**
+ * @brief Restore the search state as before a move, in a shallow search.
+ *
+ * @param search  search.
+ * @param move    played move.
+ */
+void search_restore_shallow(Search *search, const Move *move)
+{
+	search_swap_parity(search, move->x);
+	empty_restore(search->empties, move->x);
+	board_restore(&search->board, move);
+	eval_restore(&search->eval);
+	++search->n_empties;
+}
+
+/**
+ * @brief Update or restore the search state over a passing move, in a shallow
+ * search.
+ *
+ * Its own inverse, as search_pass_endgame() is: with the height left alone
+ * there is nothing asymmetric left to do.
+ *
+ * @param search  search.
+ */
+void search_pass_shallow(Search *search)
+{
+	board_pass(&search->board);
+	eval_pass(&search->eval);
 }
 
 /**
@@ -1142,6 +1214,10 @@ bool search_ETC_NWS(Search *search, MoveList *movelist, uint64_t hash_code, cons
 		HashTable *hash_table = &search->hash_table;
 		const int etc_depth = depth - 1;
 		const int beta = alpha + 1;
+		// Accumulated locally and flushed on every exit: nothing in the loop
+		// reads the node count (the stores below use a hardcoded cost of 0),
+		// so the total is the same.
+		int64_t n_etc_nodes = 0;
 
 
 		CUTOFF_STATS(++statistics.n_etc_try;)
@@ -1149,7 +1225,7 @@ bool search_ETC_NWS(Search *search, MoveList *movelist, uint64_t hash_code, cons
 			// TODO: existing function ?
 			next.opponent = search->board.player ^ (move->flipped | x_to_bit(move->x));
 			next.player = search->board.opponent ^ move->flipped;
-			SEARCH_UPDATE_ALL_NODES(search->n_nodes);
+			SEARCH_UPDATE_ALL_NODES(n_etc_nodes);
 
 			if (USE_SC && alpha <= -NWS_STABILITY_THRESHOLD[search->n_empties]) {
 				*score = 2 * get_stability(next.opponent, next.player) - SCORE_MAX;
@@ -1158,6 +1234,7 @@ bool search_ETC_NWS(Search *search, MoveList *movelist, uint64_t hash_code, cons
 					store_set(&store,  alpha, beta, *score, move->x);
 					hash_store(hash_table, &search->board, hash_code, &store);
 					CUTOFF_STATS(++statistics.n_esc_high_cutoff;)
+					search->n_nodes += n_etc_nodes;
 					return true;
 				}
 			}
@@ -1170,10 +1247,12 @@ bool search_ETC_NWS(Search *search, MoveList *movelist, uint64_t hash_code, cons
 					store_set(&store,  alpha, beta, *score, move->x);
 					hash_store(hash_table, &search->board, hash_code, &store);
 					CUTOFF_STATS(++statistics.n_etc_high_cutoff;)
+					search->n_nodes += n_etc_nodes;
 					return true;
 				}
 			}
 		}
+		search->n_nodes += n_etc_nodes;
 	}
 
 	return false;
@@ -1231,10 +1310,11 @@ void search_stop_all(Search *search, const Stop stop)
 int search_guess(Search *search, const Board *board)
 {
 	HashData hash_data;
+	const uint64_t hash_code = board_get_hash_code(board);
 	int move = NOMOVE;
 
-	if (hash_get(&search->pv_table, board, board_get_hash_code(board), &hash_data)) move = hash_data.move[0];
-	if (move == NOMOVE && hash_get(&search->hash_table, board, board_get_hash_code(board), &hash_data)) move = hash_data.move[0];
+	if (hash_get(&search->pv_table, board, hash_code, &hash_data)) move = hash_data.move[0];
+	if (move == NOMOVE && hash_get(&search->hash_table, board, hash_code, &hash_data)) move = hash_data.move[0];
 
 	return move;
 }

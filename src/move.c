@@ -303,6 +303,9 @@ void movelist_evaluate_fast(MoveList *movelist, Search *search, const HashData *
 	Board *board = &search->board;
 	Move *move;
 	int w_parity, score;
+	// Accumulated locally and flushed once: nothing in the loop body reads
+	// the node count, so the total stored is bit-identical.
+	int64_t n_sort_nodes = 0;
 
 	if (n_empties < 12) w_parity = W_LOW_PARITY;
 	else /*if (n_empties < 21)*/ w_parity = W_MID_PARITY;
@@ -314,7 +317,7 @@ void movelist_evaluate_fast(MoveList *movelist, Search *search, const HashData *
 		else if (move->x == hash_data->move[0]) score = W_HASH_MOVE_0;
 		else if (move->x == hash_data->move[1]) score = W_HASH_MOVE_1;
 		else {
-			SEARCH_UPDATE_ALL_NODES(search->n_nodes);
+			SEARCH_UPDATE_ALL_NODES(n_sort_nodes);
 
 			score = SQUARE_VALUE[move->x]; // square type
 			if (search->parity & QUADRANT_ID[move->x]) score += w_parity;
@@ -335,6 +338,7 @@ void movelist_evaluate_fast(MoveList *movelist, Search *search, const HashData *
 		}
 		move->score = score;
 	}
+	search->n_nodes += n_sort_nodes;
 }
 
 
@@ -395,7 +399,7 @@ void movelist_evaluate(MoveList *movelist, Search *search, const HashData *hash_
 				score = SQUARE_VALUE[move->x]; // square type
 				if (search->parity & QUADRANT_ID[move->x]) score += w_parity;
 
-				search_update_midgame(search, move);
+				search_update_shallow(search, move);
 					SEARCH_UPDATE_ALL_NODES(search->n_nodes);
 #if USE_SIMD && defined(__AVX2__)
 					const __m128i m_pm =  get_moves_and_potential(_mm256_set1_epi64x(board->player), _mm256_set1_epi64x(board->opponent));
@@ -422,7 +426,7 @@ void movelist_evaluate(MoveList *movelist, Search *search, const HashData *hash_
 						score += ((SCORE_MAX - PVS_shallow(search, SCORE_MIN, -sort_alpha, sort_depth))) * W_EVAL; // > 3 level bonus
 						break;
 					}
-				search_restore_midgame(search, move);
+				search_restore_shallow(search, move);
 			}
 			move->score = score;
 		}

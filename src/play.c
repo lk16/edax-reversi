@@ -714,13 +714,16 @@ static int play_alternative(Play *play, Move *played, Move *alternative, int *de
 	Result *result = search->result;
 	Board excluded, board, unique;
 	Move *move;
+	uint64_t hash_code;
 
 	search_set_board(search, &play->board, play->player);
+	// search->board is fixed from here on, so its hash code is computed once.
+	hash_code = board_get_hash_code(&search->board);
 	if (A1 <= played->x && played->x <= H8) {
 		movelist_exclude(&search->movelist, played->x);
-		hash_exclude_move(&search->pv_table, &search->board, board_get_hash_code(&search->board), played->x);
-		hash_exclude_move(&search->hash_table, &search->board, board_get_hash_code(&search->board), played->x);
-		hash_exclude_move(&search->shallow_table, &search->board, board_get_hash_code(&search->board), played->x);
+		hash_exclude_move(&search->pv_table, &search->board, hash_code, played->x);
+		hash_exclude_move(&search->hash_table, &search->board, hash_code, played->x);
+		hash_exclude_move(&search->shallow_table, &search->board, hash_code, played->x);
 		// also remove moves leading to symmetrical positions
 		board_next(&play->board, played->x, &board);
 		board_unique(&board, &excluded);
@@ -728,9 +731,9 @@ static int play_alternative(Play *play, Move *played, Move *alternative, int *de
 			board_next(&play->board, move->x, &board);
 			board_unique(&board, &unique);
 			if (board_equal(&excluded, &unique)) {
-				hash_exclude_move(&search->pv_table, &search->board, board_get_hash_code(&search->board), move->x);
-				hash_exclude_move(&search->hash_table, &search->board, board_get_hash_code(&search->board), move->x);
-				hash_exclude_move(&search->shallow_table, &search->board, board_get_hash_code(&search->board), move->x);
+				hash_exclude_move(&search->pv_table, &search->board, hash_code, move->x);
+				hash_exclude_move(&search->hash_table, &search->board, hash_code, move->x);
+				hash_exclude_move(&search->shallow_table, &search->board, hash_code, move->x);
 				move = movelist_exclude(&search->movelist, move->x);
 			}
 		}

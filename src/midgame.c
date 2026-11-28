@@ -59,6 +59,10 @@ int search_eval_1(Search *search, const int alpha, int beta)
 	EvalLeaf leaf;
 	Move move;
 	int x, score, bestscore;
+	// The leaf node counter is accumulated in a local and flushed once, rather
+	// than read-modify-written in memory once per move: nothing in the loop
+	// body reads the node count, so the total stored is the same.
+	int64_t n_eval_nodes = 0;
 
 
 	SEARCH_STATS(++statistics.n_search_eval_1);
@@ -71,8 +75,11 @@ int search_eval_1(Search *search, const int alpha, int beta)
 		foreach_empty (x, search->empties) {
 			if (moves & x_to_bit(x)) {
 				board_get_move(board, x, &move);
-				if (move_wipeout(&move, board)) return SCORE_MAX;
-				SEARCH_UPDATE_EVAL_NODES(search->n_nodes);
+				if (move_wipeout(&move, board)) {
+					search->n_nodes += n_eval_nodes;
+					return SCORE_MAX;
+				}
+				SEARCH_UPDATE_EVAL_NODES(n_eval_nodes);
 					score = -eval_leaf_score(&leaf, &move);
 
 				/* Keep the running maximum without branching on it: an
@@ -87,13 +94,14 @@ int search_eval_1(Search *search, const int alpha, int beta)
 				if (bestscore >= beta) break;
 			}
 		}
+		search->n_nodes += n_eval_nodes;
 		if (bestscore <= EVAL_MIN) bestscore = EVAL_MIN;
 		else if (bestscore >= EVAL_MAX) bestscore = EVAL_MAX;
 	} else {
 		if (can_move(board->opponent, board->player)) {
-			search_update_pass_midgame(search);
+			search_pass_shallow(search);
 				bestscore = -search_eval_1(search, -beta, -alpha);
-			search_restore_pass_midgame(search);
+			search_pass_shallow(search);
 		} else { // game over
 			bestscore = search_solve(search);
 		}
@@ -131,9 +139,9 @@ int search_eval_2(Search *search, int alpha, const int beta)
 		foreach_empty(x, search->empties) {
 			if (moves & x_to_bit(x)) {
 				board_get_move(board, x, &move);
-				search_update_midgame(search, &move);
+				search_update_shallow(search, &move);
 					score = -search_eval_1(search, -beta, -alpha);
-				search_restore_midgame(search, &move);
+				search_restore_shallow(search, &move);
 				if (score > bestscore) {
 					bestscore = score;
 					if (bestscore >= beta) break;
@@ -143,9 +151,9 @@ int search_eval_2(Search *search, int alpha, const int beta)
 		}
 	} else {
 		if (can_move(board->opponent, board->player)) {
-			search_update_pass_midgame(search);
+			search_pass_shallow(search);
 				bestscore = -search_eval_2(search, -beta, -alpha);
-			search_restore_pass_midgame(search);
+			search_pass_shallow(search);
 		} else {
 			bestscore = search_solve(search);
 		}
@@ -298,10 +306,10 @@ int NWS_shallow(Search *search, const int alpha, int depth, HashTable *hash_tabl
 
 	if (movelist_is_empty(&movelist)) { // no moves ?
 		if (can_move(board->opponent, board->player)) { // pass ?
-			search_update_pass_midgame(search);
+			search_pass_shallow(search);
 				bestscore = -NWS_shallow(search, -beta, depth, hash_table);
 				bestmove = PASS;
-			search_restore_pass_midgame(search);
+			search_pass_shallow(search);
 		} else { // game-over !
 			bestscore = search_solve(search);
 			bestmove = NOMOVE;
@@ -310,16 +318,20 @@ int NWS_shallow(Search *search, const int alpha, int depth, HashTable *hash_tabl
 		// transposition cutoff
 		if (hash_get(hash_table, board, hash_code, &hash_data) && search_TC_NWS(&hash_data, depth, NO_SELECTIVITY, alpha, &score)) return score;
 
-		// sort the list of moves
+		// score the moves.  The selection sort is then run lazily by
+		// foreach_best_move(): it yields exactly the order movelist_sort()
+		// would have produced (same algorithm, same first-of-equals
+		// tie-break), but a beta cutoff leaves the unvisited tail unsorted
+		// instead of paying the full n(n-1)/2 pointer chases.  Nothing below
+		// the loop looks at the list.
 		movelist_evaluate(&movelist, search, &hash_data, alpha, depth);
-		movelist_sort(&movelist) ;
 
 		// loop over all moves
 		bestscore = -SCORE_INF; bestmove = NOMOVE;
-		foreach_move(move, &movelist) {
-			search_update_midgame(search, move);
+		foreach_best_move(move, &movelist) {
+			search_update_shallow(search, move);
 				score = -NWS_shallow(search, -beta, depth - 1, hash_table);
-			search_restore_midgame(search, move);
+			search_restore_shallow(search, move);
 			if (score > bestscore) {
 				bestscore = score;
 				bestmove = move->x;
@@ -381,10 +393,10 @@ int PVS_shallow(Search *search, int alpha, int beta, int depth)
 
 	if (movelist_is_empty(&movelist)) { // no moves ?
 		if (can_move(board->opponent, board->player)) { // pass ?
-			search_update_pass_midgame(search);
+			search_pass_shallow(search);
 				bestscore = -PVS_shallow(search, -beta, -alpha, depth);
 				bestmove = PASS;
-			search_restore_pass_midgame(search);
+			search_pass_shallow(search);
 		} else { // game-over !
 			bestscore = search_solve(search);
 			bestmove = NOMOVE;
@@ -393,15 +405,15 @@ int PVS_shallow(Search *search, int alpha, int beta, int depth)
 		// transposition
 		hash_get(shallow_table, board, hash_code, &hash_data);
 
-		// sort the list of moves
+		// score the moves; see NWS_shallow() for why the sort is left to
+		// foreach_best_move().
 		movelist_evaluate(&movelist, search, &hash_data, alpha, depth);
-		movelist_sort(&movelist) ;
 
 		// loop over all moves
 		bestscore = -SCORE_INF; bestmove = NOMOVE;
 		lower = alpha;
-		foreach_move(move, &movelist) {
-			search_update_midgame(search, move);
+		foreach_best_move(move, &movelist) {
+			search_update_shallow(search, move);
 				if (bestscore == -SCORE_INF) {
 					score = -PVS_shallow(search, -beta, -lower, depth - 1);
 				} else {
@@ -410,7 +422,7 @@ int PVS_shallow(Search *search, int alpha, int beta, int depth)
 						score = -PVS_shallow(search, -beta, -lower, depth - 1);
 					}
 				}
-			search_restore_midgame(search, move);
+			search_restore_shallow(search, move);
 			if (score > bestscore) {
 				bestscore = score;
 				bestmove = move->x;
@@ -495,8 +507,8 @@ int NWS_midgame(Search *search, const int alpha, int depth, Node *parent)
 			node.bestscore = search_solve(search);
 		}
 	} else {
-		// transposition cutoff
-		hash_code = board_get_hash_code(board);
+		// transposition cutoff.  hash_code is the one computed above for the
+		// prefetch: nothing between here and there touches the board.
 		if ((hash_get(hash_table, board, hash_code, &hash_data) || hash_get(pv_table, board, hash_code, &hash_data))
 		 && search_TC_NWS(&hash_data, depth, search->selectivity, alpha, &score)) return score;
 
