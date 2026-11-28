@@ -489,8 +489,8 @@ int NWS_midgame(Search *search, const int alpha, int depth, Node *parent)
 			node.bestscore = search_solve(search);
 		}
 	} else {
-		// transposition cutoff
-		hash_code = board_get_hash_code(board);
+		// transposition cutoff.  hash_code is the one computed above for the
+		// prefetch: nothing between here and there touches the board.
 		if ((hash_get(hash_table, board, hash_code, &hash_data) || hash_get(pv_table, board, hash_code, &hash_data))
 		 && search_TC_NWS(&hash_data, depth, search->selectivity, alpha, &score)) return score;
 
