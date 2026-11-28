@@ -33,7 +33,7 @@ int search_eval_0(Search *search)
 	SEARCH_STATS(++statistics.n_search_eval_0);
 	SEARCH_UPDATE_EVAL_NODES(search->n_nodes);
 
-	score = eval_accumulate(&search->eval);
+	score = eval_accumulate(&search->eval, search->n_empties);
 
 	if (score <= EVAL_MIN) score = EVAL_MIN;
 	else if (score >= EVAL_MAX) score = EVAL_MAX;
@@ -67,7 +67,7 @@ int search_eval_1(Search *search, const int alpha, int beta)
 	if (moves) {
 		bestscore = -SCORE_INF;
 		if (beta >= EVAL_MAX) beta = EVAL_MAX;
-		eval_leaf_begin(eval, &leaf);
+		eval_leaf_begin(eval, &leaf, search->n_empties);
 		foreach_empty (x, search->empties) {
 			if (moves & x_to_bit(x)) {
 				board_get_move(board, x, &move);

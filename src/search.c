@@ -822,8 +822,8 @@ void search_update_midgame(Search *search, const Move *move)
 	search_swap_parity(search, move->x);
 	empty_remove(search->empties, move->x);
 	board_update(&search->board, move);
-	eval_update(&search->eval, move);
 	--search->n_empties;
+	eval_update(&search->eval, move, search->n_empties);
 	++search->height;
 	search->node_type[search->height] = next_node_type[search->node_type[search->height- 1]];
 	assert(search->n_empties >= 0);

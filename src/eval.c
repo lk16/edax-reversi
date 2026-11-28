@@ -469,15 +469,24 @@ static const uint32_t FEATURE_OFFSET[] = {
 	29484, 29485
 };
 
-/** Evaluation weights by color & ply */
-static int16_t *EVAL_WEIGHT[65][2];
-
-/** number of weights / features / plies*/
+/** number of weights / features / game stages */
 enum uint32_t {
 	EVAL_N_WEIGHT = 226315, //< number of weights
 	EVAL_N_FEATURE = 47,    //< number of features
-	EVAL_N_PLY = 61         //< number of plies (0 to 60)
+	EVAL_N_EMPTY = 61       //< number of empty-square counts (0 to 60)
  };
+
+/**
+ * Evaluation weights by number of empty squares & color.
+ *
+ * eval.dat stores one weight block per ply, ply 0 first; a position with
+ * n empty squares is at ply 60 - n, so eval_open() loads the block of ply p
+ * into EVAL_WEIGHT[EVAL_N_EMPTY - 1 - p].  Indexing by empty count rather
+ * than by ply lets the search index the weights with the empty-square counter
+ * it already maintains, instead of keeping a second counter to undo the
+ * "60 - n_empties" subtraction.
+ */
+static int16_t *EVAL_WEIGHT[EVAL_N_EMPTY][2];
 
 /** eval weight load status */
 static int EVAL_LOADED = 0;
@@ -612,14 +621,15 @@ void eval_open(const char* file)
 	EVAL_C9  = unpack( 9, 19683, sym_C9);      // 9 corner squares 19683 -> 1006
 	EVAL_C10 = unpack(10, 59049, sym_C10);     // 10 squares (angle + X) : 59049 -> 29889
 
-	// allocation
-	int16_t *eval_weight = (int16_t*) malloc(2 * EVAL_N_PLY * (EVAL_N_WEIGHT + 2) * sizeof (int16_t));
+	// allocation: one row per empty-square count, rows laid out in ascending
+	// order of the index they are reached by (eval_close() frees row 0).
+	int16_t *eval_weight = (int16_t*) malloc(2 * EVAL_N_EMPTY * (EVAL_N_WEIGHT + 2) * sizeof (int16_t));
 	if (eval_weight == NULL) fatal_error("Cannot allocate evaluation weights.\n");
 	EVAL_WEIGHT[0][0] = eval_weight + 1;
 	EVAL_WEIGHT[0][1] = eval_weight + 1 + EVAL_N_WEIGHT + 1;
-	for (ply = 1; ply < EVAL_N_PLY; ply++) {
-		EVAL_WEIGHT[ply][0] = EVAL_WEIGHT[ply - 1][0] + 2 * (EVAL_N_WEIGHT + 1);
-		EVAL_WEIGHT[ply][1] = EVAL_WEIGHT[ply][0] + EVAL_N_WEIGHT + 1;
+	for (i = 1; i < EVAL_N_EMPTY; i++) {
+		EVAL_WEIGHT[i][0] = EVAL_WEIGHT[i - 1][0] + 2 * (EVAL_N_WEIGHT + 1);
+		EVAL_WEIGHT[i][1] = EVAL_WEIGHT[i][0] + EVAL_N_WEIGHT + 1;
 	}
 
 	// data reading
@@ -644,93 +654,97 @@ void eval_open(const char* file)
 		release = bswap_32(release);
 		build = bswap_32(build);
 	}
-	// Weights : read & unpacked them
-	for (ply = 0; ply < EVAL_N_PLY; ply++) {
+	// Weights : read & unpacked them.  The blocks come in ply order, so the
+	// block of ply p holds the weights of a position with 60 - p empties.
+	for (ply = 0; ply < EVAL_N_EMPTY; ply++) {
+		int16_t *const w0 = EVAL_WEIGHT[EVAL_N_EMPTY - 1 - ply][0];
+		int16_t *const w1 = EVAL_WEIGHT[EVAL_N_EMPTY - 1 - ply][1];
+
 		r = fread(w, sizeof (int16_t), n_w, f);
 		if (r != n_w) fatal_error("Cannot read evaluation weight from %s\n", file);
 		if (edax_header == XADE) for (i = 0; i < n_w; ++i) w[i] = bswap_16(w[i]);
 
-		EVAL_WEIGHT[ply][0][-1] = 0;
-		EVAL_WEIGHT[ply][1][-1] = 0;
+		w0[-1] = 0;
+		w1[-1] = 0;
 
 		j = offset = 0;
 		for (k = 0; k < EVAL_SIZE[0]; k++, j++) {
-			EVAL_WEIGHT[ply][0][j] = w[EVAL_C9[0][k] + offset];
-			EVAL_WEIGHT[ply][1][j] = w[EVAL_C9[1][k] + offset];
+			w0[j] = w[EVAL_C9[0][k] + offset];
+			w1[j] = w[EVAL_C9[1][k] + offset];
 		}
 
 		offset += EVAL_PACKED_SIZE[0];
 		for (k = 0; k < EVAL_SIZE[1]; k++, j++) {
-			EVAL_WEIGHT[ply][0][j] = w[EVAL_C10[0][k] + offset];
-			EVAL_WEIGHT[ply][1][j] = w[EVAL_C10[1][k] + offset];
+			w0[j] = w[EVAL_C10[0][k] + offset];
+			w1[j] = w[EVAL_C10[1][k] + offset];
 		}
 
 		offset += EVAL_PACKED_SIZE[1];
 		for (k = 0; k < EVAL_SIZE[2]; k++, j++) {
-			EVAL_WEIGHT[ply][0][j] = w[EVAL_S10[0][k] + offset];
-			EVAL_WEIGHT[ply][1][j] = w[EVAL_S10[1][k] + offset];
+			w0[j] = w[EVAL_S10[0][k] + offset];
+			w1[j] = w[EVAL_S10[1][k] + offset];
 		}
 
 		offset += EVAL_PACKED_SIZE[2];
 		for (k = 0; k < EVAL_SIZE[3]; k++, j++) {
-			EVAL_WEIGHT[ply][0][j] = w[EVAL_S10[0][k] + offset];
-			EVAL_WEIGHT[ply][1][j] = w[EVAL_S10[1][k] + offset];
+			w0[j] = w[EVAL_S10[0][k] + offset];
+			w1[j] = w[EVAL_S10[1][k] + offset];
 		}
 
 		offset += EVAL_PACKED_SIZE[3];
 		for (k = 0; k < EVAL_SIZE[4]; k++, j++) {
-			EVAL_WEIGHT[ply][0][j] = w[EVAL_S8[0][k] + offset];
-			EVAL_WEIGHT[ply][1][j] = w[EVAL_S8[1][k] + offset];
+			w0[j] = w[EVAL_S8[0][k] + offset];
+			w1[j] = w[EVAL_S8[1][k] + offset];
 		}
 
 		offset += EVAL_PACKED_SIZE[4];
 		for (k = 0; k < EVAL_SIZE[5]; k++, j++) {
-			EVAL_WEIGHT[ply][0][j] = w[EVAL_S8[0][k] + offset];
-			EVAL_WEIGHT[ply][1][j] = w[EVAL_S8[1][k] + offset];
+			w0[j] = w[EVAL_S8[0][k] + offset];
+			w1[j] = w[EVAL_S8[1][k] + offset];
 		}
 
 		offset += EVAL_PACKED_SIZE[5];
 		for (k = 0; k < EVAL_SIZE[6]; k++, j++) {
-			EVAL_WEIGHT[ply][0][j] = w[EVAL_S8[0][k] + offset];
-			EVAL_WEIGHT[ply][1][j] = w[EVAL_S8[1][k] + offset];
+			w0[j] = w[EVAL_S8[0][k] + offset];
+			w1[j] = w[EVAL_S8[1][k] + offset];
 		}
 
 		offset += EVAL_PACKED_SIZE[6];
 		for (k = 0; k < EVAL_SIZE[7]; k++, j++) {
-			EVAL_WEIGHT[ply][0][j] = w[EVAL_S8[0][k] + offset];
-			EVAL_WEIGHT[ply][1][j] = w[EVAL_S8[1][k] + offset];
+			w0[j] = w[EVAL_S8[0][k] + offset];
+			w1[j] = w[EVAL_S8[1][k] + offset];
 		}
 
 		offset += EVAL_PACKED_SIZE[7];
 		for (k = 0; k < EVAL_SIZE[8]; k++, j++) {
-			EVAL_WEIGHT[ply][0][j] = w[EVAL_S7[0][k] + offset];
-			EVAL_WEIGHT[ply][1][j] = w[EVAL_S7[1][k] + offset];
+			w0[j] = w[EVAL_S7[0][k] + offset];
+			w1[j] = w[EVAL_S7[1][k] + offset];
 		}
 
 		offset += EVAL_PACKED_SIZE[8];
 		for (k = 0; k < EVAL_SIZE[9]; k++, j++) {
-			EVAL_WEIGHT[ply][0][j] = w[EVAL_S6[0][k] + offset];
-			EVAL_WEIGHT[ply][1][j] = w[EVAL_S6[1][k] + offset];
+			w0[j] = w[EVAL_S6[0][k] + offset];
+			w1[j] = w[EVAL_S6[1][k] + offset];
 		}
 
 		offset += EVAL_PACKED_SIZE[9];
 		for (k = 0; k < EVAL_SIZE[10]; k++, j++) {
-			EVAL_WEIGHT[ply][0][j] = w[EVAL_S5[0][k] + offset];
-			EVAL_WEIGHT[ply][1][j] = w[EVAL_S5[1][k] + offset];
+			w0[j] = w[EVAL_S5[0][k] + offset];
+			w1[j] = w[EVAL_S5[1][k] + offset];
 		}
 
 		offset += EVAL_PACKED_SIZE[10];
 		for (k = 0; k < EVAL_SIZE[11]; k++, j++) {
-			EVAL_WEIGHT[ply][0][j] = w[EVAL_S4[0][k] + offset];
-			EVAL_WEIGHT[ply][1][j] = w[EVAL_S4[1][k] + offset];
+			w0[j] = w[EVAL_S4[0][k] + offset];
+			w1[j] = w[EVAL_S4[1][k] + offset];
 		}
 
 		offset += EVAL_PACKED_SIZE[11];
-		EVAL_WEIGHT[ply][0][j] = w[offset];
-		EVAL_WEIGHT[ply][1][j] = w[offset];
+		w0[j] = w[offset];
+		w1[j] = w[offset];
 
-		EVAL_WEIGHT[ply][0][j + 1] = 0;
-		EVAL_WEIGHT[ply][1][j + 1] = 0;
+		w0[j + 1] = 0;
+		w1[j + 1] = 0;
 	}
 
 	fclose(f);
@@ -770,7 +784,7 @@ void eval_close(void)
  */
 void eval_init(Eval *eval)
 {
-	eval->feature = (Feature*) aligned_alloc(64, adjust_size(64, EVAL_N_PLY * sizeof (Feature)));
+	eval->feature = (Feature*) aligned_alloc(64, adjust_size(64, EVAL_N_EMPTY * sizeof (Feature)));
 	if (eval->feature == NULL) fatal_error("Cannot allocate eval features");
 }
 
@@ -787,6 +801,10 @@ void eval_free(Eval *eval)
 /**
  * @brief Set up evaluation features from a board.
  *
+ * The features are stored in the slot of the board's empty-square count, the
+ * same index the weights are selected with, so that a move played from here
+ * writes the slot below and a move taken back simply stops reading it.
+ *
  * @param eval  Evaluation function.
  * @param board Board to setup features from.
  */
@@ -797,11 +815,13 @@ void eval_set(Eval *eval, const Board *board)
 	assert(board != NULL);
 
 	uint32_t i, j, c;
+	const int n_empties = board_count_empties(board);
+
+	assert(0 <= n_empties && n_empties < EVAL_N_EMPTY);
 
 	eval->player = 0;
-	eval->ply = 60 - board_count_empties(board);
 
-	uint16_t *feature = eval->feature[eval->ply].v1;
+	uint16_t *feature = eval->feature[n_empties].v1;
 
 	for (i = 0; i <= EVAL_N_FEATURE; ++i) {
 		feature[i] = 0;
@@ -827,8 +847,8 @@ static void eval_swap(Eval *eval)
  * @brief Compute the features of the position reached by playing a move.
  *
  * Split out of eval_update() so that the depth-1 leaf evaluator can run the
- * same arithmetic without touching eval->ply and eval->player, which it holds
- * fixed across its whole move loop.
+ * same arithmetic without touching eval->player, which it holds fixed across
+ * its whole move loop.
  *
  * @param out    Features of the position after the move.
  * @param in     Features of the position before the move.
@@ -1033,16 +1053,20 @@ static inline void eval_features_after(Feature *out, const Feature *in, const in
 /**
  * @brief Update the features after a player's move.
  *
- * @param eval  Evaluation function.
- * @param move  Move.
+ * @param eval      Evaluation function.
+ * @param move      Move.
+ * @param n_empties Number of empty squares *after* the move, i.e. the slot the
+ *                  new features are written to.  The caller already maintains
+ *                  this count, so Eval does not duplicate it.
  */
-void eval_update(Eval *eval, const Move *move)
+void eval_update(Eval *eval, const Move *move, const int n_empties)
 {
 	assert(eval != NULL);
 	assert(eval->feature != NULL);
+	assert(0 <= n_empties && n_empties < EVAL_N_EMPTY - 1);
 
-	const Feature *feature_in = eval->feature + eval->ply;
-	Feature *feature_out = eval->feature + (++eval->ply);
+	Feature *feature_out = eval->feature + n_empties;
+	const Feature *feature_in = feature_out + 1;
 
 	eval_features_after(feature_out, feature_in, eval->player, move);
 	eval_swap(eval);
@@ -1051,14 +1075,16 @@ void eval_update(Eval *eval, const Move *move)
 /**
  * @brief Restore the features as before a player's move.
  *
+ * Indexing the features by empty count makes taking a move back free: the
+ * parent's features are still in their own slot, so only the colour of the
+ * side to move has to be put back.
+ *
  * @param eval  Evaluation function.
- * @param move  Move.
  */
 void eval_restore(Eval *eval)
 {
 	assert(eval != NULL);
 
-	--eval->ply;
 	eval_swap(eval);
 }
 
@@ -1117,17 +1143,18 @@ static inline int eval_scale(int sum)
 /**
  * @brief raw addition of the feature weights
  *
- * @param eval the evaluation data;
- * @param player;
- * @param ply;
+ * @param eval      the evaluation data;
+ * @param n_empties number of empty squares of the position to score.
  */
-int eval_accumulate(const Eval *eval) {
+int eval_accumulate(const Eval *eval, const int n_empties) {
+	assert(0 <= n_empties && n_empties < EVAL_N_EMPTY);
+
 // the vectorised version is ~10% slower than the standard version below on zen3, so I (Richard Delorme) disabled it.
 #if 0 && USE_SIMD && defined(__AVX2__)
 
-	int *w_0 = (int*) EVAL_WEIGHT[eval->ply][eval->player];
-	int *w_1 = (int*) (EVAL_WEIGHT[eval->ply][eval->player] + WEIGHT_OFFSET[4] - 1);
-	const __m128i *f = eval->feature[eval->ply].v8;
+	int *w_0 = (int*) EVAL_WEIGHT[n_empties][eval->player];
+	int *w_1 = (int*) (EVAL_WEIGHT[n_empties][eval->player] + WEIGHT_OFFSET[4] - 1);
+	const __m128i *f = eval->feature[n_empties].v8;
 	static const __m256i o[] = {
 		_mm256_set_epi32( 19682,  19682,  19682,  19682,     -1,     -1,     -1,     -1),
 		_mm256_set_epi32(137780, 137780, 137780, 137780,  78731,  78731,  78731,  78731),
@@ -1168,9 +1195,9 @@ int eval_accumulate(const Eval *eval) {
 
 #else
 	const uint32_t *o = WEIGHT_OFFSET;
-	const int16_t *w0 = EVAL_WEIGHT[eval->ply][eval->player];
+	const int16_t *w0 = EVAL_WEIGHT[n_empties][eval->player];
 	int sum = eval_sum(w0, w0 + o[1], w0 + o[2], w0 + o[3], w0 + o[4],
-		eval->feature[eval->ply].v1);
+		eval->feature[n_empties].v1);
 #endif
 
 	return eval_scale(sum);
@@ -1179,25 +1206,31 @@ int eval_accumulate(const Eval *eval) {
 /**
  * @brief Hoist the loop-invariant part of a depth-1 leaf evaluation.
  *
- * Every child of a depth-1 node is evaluated at the same ply and for the same
- * colour, so EVAL_WEIGHT[ply][player] and the five weight bases derived from
- * it only have to be computed once per node instead of once per move.
+ * Every child of a depth-1 node has the same empty count and the same colour
+ * to move, so the child's weight row and the five weight bases derived from it
+ * only have to be computed once per node instead of once per move.
  *
- * @param eval Evaluation function, positioned on the node itself.
- * @param leaf Receives the invariants.
+ * @param eval      Evaluation function, positioned on the node itself.
+ * @param leaf      Receives the invariants.
+ * @param n_empties Number of empty squares of the node itself; the children
+ *                  have one less.  The caller only reaches here when a legal
+ *                  move exists, hence n_empties >= 1.
  */
-void eval_leaf_begin(const Eval *eval, EvalLeaf *leaf)
+void eval_leaf_begin(const Eval *eval, EvalLeaf *leaf, const int n_empties)
 {
 	const uint32_t *o = WEIGHT_OFFSET;
-	const int16_t *w0 = EVAL_WEIGHT[eval->ply + 1][eval->player ^ 1];
+
+	assert(1 <= n_empties && n_empties < EVAL_N_EMPTY);
+
+	const int16_t *w0 = EVAL_WEIGHT[n_empties - 1][eval->player ^ 1];
 
 	leaf->w0 = w0;
 	leaf->w1 = w0 + o[1];
 	leaf->w2 = w0 + o[2];
 	leaf->w3 = w0 + o[3];
 	leaf->w4 = w0 + o[4];
-	leaf->in = eval->feature + eval->ply;
-	leaf->out = eval->feature + eval->ply + 1;
+	leaf->in = eval->feature + n_empties;
+	leaf->out = eval->feature + n_empties - 1;
 	leaf->player = eval->player;
 }
 
@@ -1206,8 +1239,8 @@ void eval_leaf_begin(const Eval *eval, EvalLeaf *leaf)
  * point of view.
  *
  * Equivalent to eval_update(); eval_accumulate(); eval_restore(), down to the
- * last bit, but without storing eval->ply / eval->player and re-reading them
- * (and the weight base pointers they index) once per move.
+ * last bit, but without storing and re-reading eval->player (and the weight
+ * base pointers it indexes) once per move.
  *
  * @param leaf Invariants from eval_leaf_begin().
  * @param move Move to play.
