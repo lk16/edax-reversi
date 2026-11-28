@@ -67,6 +67,8 @@ void statistics_init(void)
 	statistics.n_solve_2 = 0;
 	statistics.n_solve_3 = 0;
 	statistics.n_search_solve_4 = 0;
+	statistics.n_solve_5 = 0;
+	statistics.n_solve_6 = 0;
 	statistics.n_search_eval_0 = 0;
 	statistics.n_search_eval_1 = 0;
 	statistics.n_search_eval_2 = 0;
@@ -150,6 +152,8 @@ void statistics_print(FILE *f)
 		fprintf(f, "NWS_local_endgame   = %12" PRIu64 "\n", statistics.n_NWS_local_endgame);
 		fprintf(f, "NWS_shallow_endgame = %12" PRIu64 "\n", statistics.n_NWS_shallow_endgame);
 		fprintf(f, "NWS_solve_4         = %12" PRIu64 "\n", statistics.n_search_solve_4);
+		fprintf(f, "NWS_solve_5         = %12" PRIu64 "\n", statistics.n_solve_5);
+		fprintf(f, "NWS_solve_6         = %12" PRIu64 "\n", statistics.n_solve_6);
 		fprintf(f, "NWS_solve_3         = %12" PRIu64 "\n", statistics.n_solve_3);
 		fprintf(f, "NWS_solve_2         = %12" PRIu64 "\n", statistics.n_solve_2);
 		fprintf(f, "NWS_solve_1         = %12" PRIu64 "\n", statistics.n_solve_1);
