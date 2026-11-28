@@ -22,14 +22,16 @@ cached, so these have to be baked into the image.
        valgrind --tool=cachegrind --D1=32768,4,64 --LL=524288,16,64 \
                 ./lEdax-x86-64-v3 -solve problem/bench-midgame.obf -d 20 ...
 
-   This is the one measurement the whole analysis is missing. ~74% of the
-   workload is the leaf evaluator, whose core is `eval_sum`: 47 scattered
-   2-byte loads into a 452 KB per-ply weight slice. On this EPYC those mostly
-   hit cache; on an A53 with 512 KB of L2 shared by four cores they will not,
-   and *every* judgement about what to optimise next for the real target hangs
-   on how cache-bound that actually is. Caveat to respect when reading the
-   output: cachegrind models no hardware prefetcher, so absolute miss counts
-   are an upper bound; comparisons between variants are still sound.
+   **Demoted.** This was written believing the leaf evaluator was cache-bound.
+   It is not: trace-driven simulation over 91.2 M real weight accesses shows
+   44.8 of `eval_sum`'s 47 loads hit L1 and a 512 KB-resident table is within
+   0.8 ns of an L1-resident one, so the RK3399's L2 is ample and the memory
+   term is only ~3.5% of total runtime (see `docs/optimization-results.md`).
+   Cachegrind would still be useful for confirming that on actual RK3399
+   geometry and for any future layout work, but it is no longer the critical
+   missing measurement. Caveat if used: cachegrind models no hardware
+   prefetcher, so absolute miss counts are an upper bound; comparisons between
+   variants are still sound.
 2. **`linux-perf`** — real hardware counters on x86 (IPC, cache-misses,
    branch-misses, stalled cycles). `/proc/sys/kernel/perf_event_paranoid` is 2
    here, so user-space-only events work without extra capabilities. Needs a
@@ -132,15 +134,13 @@ Measured or analysed but not applied, with the reason.
   calls `crc32c_u64` twice per call at essentially every node; a Zobrist hash
   would make that nearly free. It changes which positions collide in the
   table, so node counts change — search-altering, needs a strength check.
-* **The leaf evaluator's footprint**, which is where any further large win has
-  to come from, since it is still ~74% of the workload. `eval_sum`'s 47 loads
-  are irreducible without changing the evaluation function, so the lever is
-  the resident size: the weights are unpacked 4x at load time (13.3 MB on disk
-  -> 52.7 MB resident) to avoid computing a symmetry-folded index. Re-folding
-  would quarter the footprint but add a dependent load per feature, which is
-  the wrong trade on an in-order A53 — *unless* the cache-miss saving
-  outweighs it. Item 1 above (cachegrind with RK3399 geometry) is how to find
-  out without a Rock.
+* **Re-folding the weight table to quarter its footprint** (the weights are
+  unpacked 4x at load time, 13.3 MB on disk -> 52.7 MB resident, to avoid
+  computing a symmetry-folded index). **Do not do this.** It was the obvious
+  move while the leaf eval was assumed cache-bound; it is not. Re-folding adds
+  a dependent load per feature to save memory that measurement says is not
+  costing us — the wrong trade on any core, and especially on an in-order A53.
+  Recorded here so nobody re-derives it from the flat profile.
 
 ## Known defects not fixed
 
