@@ -15,25 +15,67 @@ real Rock.
 
 ## Headline
 
-`-d 32 -selectivity 0 -n 1 -h 21`, 20 positions at 12-30 discs
-(`bin/problem/bench-midgame.obf`, 12.95 G nodes), `bench/race.sh -r 3`:
+**Read this first: the production grid has two very different shapes, and most
+of the work below was measured on the minority one.**
 
-| build | best CPU | nodes | vs baseline |
+`root.c:808` does `if (options.depth >= n_empties) search->depth = end =
+n_empties`. So a cell of the `-d 32..39` x 12-30 disc grid becomes an
+exact-shaped solve iff `depth >= 64 - discs` -- 12 of the 80 cells (26 discs
+at d38-39, 28 at d36-39, 30 at d34-39). Measured share of runtime inside
+`endgame.c`:
+
+| discs | `-d 32` | `-d 39` |
+|---|---|---|
+| 12-16 | **0.00%** (solver entered zero times) | 0.15% |
+| 26-30 | 0.29% | **61.81%** |
+
+The clamped cells cost ~100x more each (9.7 G nodes / 5:28 CPU for one 30-disc
+position at `-d 39`, against 70-114 M nodes / ~10 s for a 12-16 disc one at
+`-d 32`), so they are **>90% of the grid's total CPU**, and there the endgame
+solver is 66% of all nodes while the pattern evaluator is largely bypassed.
+
+### Both corners, final build
+
+| corner | share of production CPU | source stack | + PGO | nodes |
+|---|---|---|---|---|
+| midgame (`bench-midgame.obf -d 32`) | <10% | -8.43% | **-12.72%** | identical, 12953787913 |
+| clamped (`bench-high.obf -d 39`) | >90% | - | **-7.91%** (range -5.8 to -9.6) | identical, 9979037208 |
+
+Every number is a pure speedup: same search, same scores, same node counts.
+
+What earns the clamped-corner 8% is **not** what earns the midgame 12.7%. The
+leaf-evaluator work drives the midgame figure and contributes little where the
+evaluator is bypassed. What transfers is the tree-wide infrastructure: the
+hash spinlock removal, the ybwc per-node mutex removal, the clock-read
+throttle, the bookkeeping removals, plus solve_5/solve_6 and PGO. The
+"boring" fixes are the portable ones.
+
+### Measurement protocol, and why it changed twice
+
+| workload | protocol | control / spread | verdict |
 |---|---|---|---|
-| baseline `5660972` | 719.173 s | 12953787913 | — |
-| baseline again, under a second name | 716.978 s | 12953787913 | -0.31% |
-| all changes | 663.009 s | 12953787913 | **-7.81%** |
-| all changes + `bench/pgo-workload.sh` | 627.687 s | 12953787913 | **-12.72%** |
+| midgame `-d 32`, ~700 s lanes | simultaneous race | 0.31% | trustworthy |
+| midgame `-d 26`, ~60 s lanes | simultaneous race | 0.47% | trustworthy |
+| midgame `-d 26`, ~60 s lanes | sequential | 10-18% | unusable |
+| clamped `-d 39`, ~390 s lanes | simultaneous race | 3.65% | unusable |
+| `fforum-20-39`, 3.2 s runs | serial | 38-40% | unusable |
 
-The second row is the control: the same binary raced against itself, which
-measures the protocol's noise floor. 0.31% there is what makes the other two
-rows meaningful.
+`bench/race.sh` runs binaries simultaneously, which equalises conditions only
+when the lanes perturb each other *symmetrically*. That holds on the midgame
+benchmark. It fails on the clamped corner, where four processes each hammering
+a 50 MB hash table contend chaotically: the baseline raced against a copy of
+itself came out 3.65% apart, one binary spanning 386-430 s.
 
-Every build reports the identical node count, and a per-position diff of
-baseline against the final build matches on score, principal variation **and**
-per-position node count for all 20 positions. These are pure speedups: same
-search, same answers, less time. No change here alters what the search does,
-so there is no node-count or score trade-off to weigh.
+Short runs fail on either protocol, because this host's core clock swings
+between ~1.8 and 3.7 GHz.
+
+`bench/serial.sh` is the answer for bandwidth-bound work: one process at a
+time, interleaved, reporting the median *paired* ratio (two runs in the same
+repeat share whatever clock was in force, so dividing cancels the drift) plus
+the range of those paired estimates as a visible error bar.
+
+Always include the baseline twice under two names. A control that races itself
+is the only thing that tells you whether the rest of the table means anything.
 
 ### Correctness gate
 
