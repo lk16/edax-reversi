@@ -446,10 +446,16 @@ void search_cleanup(Search *search)
  */
 void search_set_board(Search *search, const Board *board, const int player)
 {
+	Move *move;
+
 	search->player = player;
 	search->board = *board;
 	search_setup(search);
 	search_get_movelist(search, &search->movelist);
+	// The root movelist is the only one whose Move::cost is read (by
+	// movelist_sort_cost() in PVS_root()), and a root move handed to a slave
+	// task may come back without one, so it has to start from a known value.
+	foreach_move (move, &search->movelist) move->cost = 0;
 }
 
 /**
@@ -755,9 +761,13 @@ void search_get_movelist(const Search *search, MoveList *movelist)
 	uint64_t moves = board_get_moves(board);
 	int x;
 
+	// Move::cost is *not* initialized here. It is only ever read at the root,
+	// by movelist_sort_cost()/move_next_most_expensive() on search->movelist,
+	// and only PVS_root()/task_search() ever write it (both at height 0).
+	// search_set_board() clears it once for the root movelist; initializing it
+	// at every node of the tree was a store per legal move for nothing.
 	foreach_bit(x, moves) {
 		board_get_move(board, x, move);
-		move->cost = 0;
 		previous = previous->next = move;
 		++move;
 	}
