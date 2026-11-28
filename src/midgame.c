@@ -312,13 +312,17 @@ int NWS_shallow(Search *search, const int alpha, int depth, HashTable *hash_tabl
 		// transposition cutoff
 		if (hash_get(hash_table, board, hash_code, &hash_data) && search_TC_NWS(&hash_data, depth, NO_SELECTIVITY, alpha, &score)) return score;
 
-		// sort the list of moves
+		// score the moves.  The selection sort is then run lazily by
+		// foreach_best_move(): it yields exactly the order movelist_sort()
+		// would have produced (same algorithm, same first-of-equals
+		// tie-break), but a beta cutoff leaves the unvisited tail unsorted
+		// instead of paying the full n(n-1)/2 pointer chases.  Nothing below
+		// the loop looks at the list.
 		movelist_evaluate(&movelist, search, &hash_data, alpha, depth);
-		movelist_sort(&movelist) ;
 
 		// loop over all moves
 		bestscore = -SCORE_INF; bestmove = NOMOVE;
-		foreach_move(move, &movelist) {
+		foreach_best_move(move, &movelist) {
 			search_update_shallow(search, move);
 				score = -NWS_shallow(search, -beta, depth - 1, hash_table);
 			search_restore_shallow(search, move);
@@ -395,14 +399,14 @@ int PVS_shallow(Search *search, int alpha, int beta, int depth)
 		// transposition
 		hash_get(shallow_table, board, hash_code, &hash_data);
 
-		// sort the list of moves
+		// score the moves; see NWS_shallow() for why the sort is left to
+		// foreach_best_move().
 		movelist_evaluate(&movelist, search, &hash_data, alpha, depth);
-		movelist_sort(&movelist) ;
 
 		// loop over all moves
 		bestscore = -SCORE_INF; bestmove = NOMOVE;
 		lower = alpha;
-		foreach_move(move, &movelist) {
+		foreach_best_move(move, &movelist) {
 			search_update_shallow(search, move);
 				if (bestscore == -SCORE_INF) {
 					score = -PVS_shallow(search, -beta, -lower, depth - 1);
