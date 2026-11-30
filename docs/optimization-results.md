@@ -539,6 +539,171 @@ Two things worth reading off this:
   `docs/TODO.md`'s "tried and not yet working" note on extracting `solve_2`
   cleanly for `llvm-mca`.
 
+## Pinning down the clamped corner's low IPC (task 3)
+
+The `llvm-mca` lift this needed (`solve_1`/`solve_2`, the NEON branch of
+`count_last_flip`, etc.) the previous session couldn't do, now done — plus
+exact `callgrind` attribution on the endgame workload itself.
+
+### `callgrind`, exact instruction counts
+
+`bench-high.obf -d 39` is one of the clamped cells itself (34 empties,
+~5:28 CPU natively), so a direct `callgrind` run is off the table: a quick
+calibration (`fforum-1-19.obf`, 0.07 s native) cost 6.7 s under `callgrind`
+— **~95x**. At that rate `bench-high` would run for hours. Used
+`fforum-40-59.obf -d 60` instead (the measurement rules' own validated
+endgame stand-in, same reason it stands in for the Rock races): 11.5 s
+native, ~18 minutes under `callgrind`, same code paths, same >90%-of-CPU
+shape.
+
+Function-level (`callgrind_annotate`, 58.5 G instructions total):
+
+| function | share |
+|---|---:|
+| `search_eval_1` | 21.97% |
+| `movelist_evaluate_fast` | 12.89% |
+| `solve_2` | 11.99% |
+| `solve_3` | 9.36% |
+| `NWS_local_endgame` | 8.16% |
+| `solve_4` | 7.19% |
+| `solve_5` | 5.61% |
+| `search_eval_2` | 5.02% |
+| `solve_6` | 3.93% |
+
+`solve_2`+`solve_3`+`solve_4`+`solve_5`+`solve_6` = **38.1%** of all
+instructions on this stand-in (this workload still has some unclamped
+positions at the start of each game, hence `search_eval_1` is not zero the
+way it would be in a fully clamped cell — see the headline).
+
+A second build with `-g` added (otherwise identical flags, so codegen is
+unaffected — confirmed same 346205480-node result) gives *line-level*
+attribution. `solve_2`'s own body, annotated:
+
+```
+  297,070,320 ( 0.51%)  {                                                    <- prologue
+  526,902,136 ( 0.90%)  if ((NEIGHBOUR[x1] & opponent) && (flipped = flip(x1, player, opponent))) {
+   34,097,046 ( 0.06%)      bestscore = solve_1(opponent ^ flipped, alpha, x2);
+  156,814,011 ( 0.27%)      if ((bestscore > alpha) && (NEIGHBOUR[x2] & opponent) && (flipped = flip(x2, player, opponent))) {
+  396,093,760 ( 0.68%)  return bestscore;                                    <- epilogue
+```
+
+plus, attributed to `solve_2` but physically inlined from the included
+variant files: `flip_avx_acepck.c` **4.30%** and `count_last_flip_bmi2.c`
+**3.37%** (vs. `endgame.c`'s own control-flow logic at **4.09%**) — on x86,
+the inlined `flip()`/`count_last_flip()` bodies cost about as much as
+`solve_2`'s own branching, not more. The single hottest *line* in the whole
+function is the first neighbour-and-flip test, unsurprising since it is
+evaluated unconditionally on every call and short-circuits the rest.
+
+### `llvm-mca`: the real difference is dispatch, not arithmetic
+
+Lifted `solve_1`/`solve_2` verbatim from `endgame.c`, plus whichever
+`flip()`/`count_last_flip()` the target actually uses, into a standalone TU
+(same freestanding technique as `docs/arm-tuning.md` section 2). Two things
+had to be gotten right that the previous session's attempt didn't reach:
+
+* **Compiled through a real `-flto` link, not `-c`.** A bare `-O3 -c`
+  compile leaves `solve_2` calling out to real `flip`/`solve_1`/
+  `count_last_flip` symbols (multiple call sites in one small test function
+  discourage clang's local inliner), which is *not* what the real binary
+  does. Checked against `lEdax-x86-64-v3` itself (`nm`/`objdump`): the real
+  build has **no `solve_1`, `flip`, or `count_last_flip` symbol anywhere** —
+  both are fully inlined into every caller, and `solve_2` alone survives as
+  a standalone symbol (many callers across `endgame.c`) with zero `call`
+  instructions inside it. Reproducing that needed `solve_2` marked
+  `noinline` (so a synthetic one-caller harness doesn't inline it away,
+  which the real multi-caller binary never does) and a real `-flto` link
+  against real `NEIGHBOUR`/`MASK_X` table data (an all-zero dummy table
+  makes every neighbour check provably false, collapsing all of `solve_2`'s
+  branches at compile time — caught this by checking the output disassembly
+  was suspiciously tiny).
+* **`llvm-objdump` output needs real reassembly, not text surgery.**
+  `docs/TODO.md` flagged this and didn't resolve it: branch targets are raw
+  addresses (`je 0x4019d7 <solve_2+0x1e7>`), not labels. Wrote the promised
+  fix — a script that turns every instruction's own address into a local
+  `.L` label and rewrites every internal branch/call operand referencing
+  one of those addresses into the matching label, so the extract reassembles
+  and `llvm-mca` can consume it directly. One more wrinkle past what
+  `docs/TODO.md` anticipated: AArch64 disassembly uses `#` as the
+  *immediate* prefix (`stp x29, x30, [sp, #-0x60]!`), not a comment marker
+  the way x86 AT&T syntax does — stripping `#...` as a trailing comment
+  (correct on x86) silently corrupts every ARM immediate. Comments on ARM
+  are `//`; the strip has to be architecture-aware.
+
+With that, `solve_2` lifted for all three models (x86's real defaults —
+`AVX_ACEPCK` flip, `BMI2` count_last_flip — vs ARM's real defaults —
+`NEON_BITSCAN` flip, `COUNT_LAST_FLIP_KINDERGARTEN`) shows a structural
+difference `llvm-mca`'s crude call-latency model (100 cy flat, per
+`docs/TODO.md`) doesn't fully capture but is real nonetheless:
+
+* **x86's defaults are both branchless, direct computation.** `flip()`
+  (`AVX_ACEPCK`) is pure AVX2 vector arithmetic; `count_last_flip()`
+  (`BMI2`) is a `pext`-based bit trick. Neither dispatches through a
+  function-pointer table, so once inlined, `solve_2` on x86 has **zero**
+  indirect calls.
+* **ARM's defaults are both per-square function-pointer dispatch.**
+  `MOVE_GENERATOR_NEON_BITSCAN`'s `flip()` is `FLIP[x](P, O)` (confirmed
+  already in task 4's writeup); it turns out
+  `COUNT_LAST_FLIP_KINDERGARTEN`'s `count_last_flip()` has the *same*
+  shape — `last_flip[x](P)` through a 66-entry function-pointer table
+  (`count_last_flip_kindergarten.c`, like `CARRY_64`; only `PLAIN` computes
+  directly). So on ARM, every `flip()` and every `count_last_flip()` call
+  inside `solve_2`/`solve_1` is a real `blr` through a table, confirmed in
+  the lifted disassembly and flagged by `llvm-mca` itself ("found a call ...
+  call instructions are not correctly modeled").
+* **Isolating just the `count_last_flip` half of this (holding `flip()` at
+  the ARM default) is large and swaps direction between clusters once the
+  indirect call is removed:** lifted `solve_1` (the only function that
+  calls `count_last_flip`, not `flip`) with `KINDERGARTEN` vs `PLAIN`:
+
+  | | `COUNT_LAST_FLIP_KINDERGARTEN` (default) | `COUNT_LAST_FLIP_PLAIN` |
+  |---|---:|---:|
+  | cortex-a53, cy/call (`-iterations 200`) | 372.0 (indirect call) | **100.0** |
+  | cortex-a72, cy/call | 47.8 (indirect call) | **59.1** |
+
+  `PLAIN` removes the `blr` entirely (no "found a call" warning) on both
+  clusters. On the in-order A53 this is unambiguous — `llvm-mca` already
+  flagged the call as unmodeled, but even crediting it nothing, 100 cy for
+  ~104 real instructions is a plausible in-order floor, well under
+  `KINDERGARTEN`'s model. The A72 number is noisier (an out-of-order core
+  can speculate past a well-predicted indirect call, which is exactly what
+  the crude 100 cy charge can't represent either way — so `59.1` could
+  plausibly be an *overestimate* of `PLAIN`'s true cost relative to
+  `KINDERGARTEN`'s, not an underestimate of the dispatch cost. Take the
+  direction, not the magnitude, on the A72.
+* **On x86, this is invisible** — raced the real binary (not the synthetic
+  lift), `DFLAGS=-DCOUNT_LAST_FLIP=1` (`KINDERGARTEN`, forcing the
+  ARM-default dispatch shape onto x86) vs `=3` (`PLAIN`), `fforum-40-59.obf
+  -d 60`, duplicate baseline lanes: `-0.62%` to `+0.05%`, inside the ~1.4%
+  noise floor. Expected, not a contradiction: an out-of-order core with a
+  good indirect-branch predictor hides a well-predicted table dispatch that
+  an in-order A53 cannot. This is exactly why it needs a Rock race, not an
+  x86 one, to settle — x86 structurally cannot see this effect either way.
+* **Side finding, unrelated to ARM:** both `KINDERGARTEN` and `PLAIN` beat
+  the real x86 default (`BMI2`) by **~22%** on this host in that same race
+  (`lEdax-clf-default-bmi2`: 3.09 s vs 2.41-2.42 s for 107413861 nodes of
+  `fforum-20-39.obf`). This AMD EPYC is "cpu family 23 = Zen/Zen2" (already
+  on file in this document, re the `eval_accumulate` AVX2-gather Zen3
+  comment) — `pext`/`pdep` are implemented in slow microcode on Zen1/Zen2
+  specifically (fixed from Zen3 on). Not a clamped-corner finding and not
+  actioned here; flagging it because it is the kind of host-specific trap
+  this whole document warns about elsewhere.
+
+**Conclusion: the dependency chain is real but the bigger lever is
+dispatch.** `solve_2`'s own branches and the inlined `flip()`/
+`count_last_flip()` arithmetic cost roughly the same on x86 (confirmed by
+`callgrind`'s line-level split above); on ARM, both of the *default*
+variants for those two functions additionally pay an indirect-call tax that
+x86's defaults don't, and that tax is specifically the kind of cost an
+in-order core can't hide. `COUNT_LAST_FLIP_PLAIN` (3) is a pure
+node-count-preserving speedup candidate (already verified bit-identical to
+every other `COUNT_LAST_FLIP` variant in this document's ARM correctness
+table) that `docs/arm-tuning.md`'s priority 5 dismissed on the strength of
+the *midgame* corner's profile, where `count_last_flip` is under 1% of
+runtime — that dismissal does not hold in the clamped corner, where
+`solve_1`/`solve_2` are the majority of all nodes. Added to the Rock race
+list below.
+
 ## Rock session 2026-11-30: codegen and PGO on the RK3399
 
 rock-30, cordoned, flippy workers removed. `bench/race.sh -r 3`, all six cores
