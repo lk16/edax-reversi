@@ -16,6 +16,105 @@ the endgame solver is never entered. In the 12 *clamped* cells
 corner, so read any "share of runtime" figure as a midgame-corner figure unless
 it says otherwise.
 
+## Next Rock session: race list
+
+Everything below is sandbox-only evidence (`llvm-mca`, x86 proxy races) for
+a change that needs the real hardware to settle. Shipped build for every
+binary: `CC=gcc ARCH=armv8-a+crc` (generic tuning — confirmed on the Rock,
+no `-mtune`/`-mcpu` choice helps), PGO via `bench/pgo-workload.sh` or
+`bench/pgo-aarch64.sh`'s qemu-trained route so results reflect the build
+that would actually ship, not a debug build's codegen. Each binary name
+below needs `mv`-ing to that name right after its build — `DFLAGS` is not
+part of the Makefile's `EXE`, so repeated builds overwrite each other (see
+`docs/arm-tuning.md`'s `MOVE_GENERATOR` loop for the pattern). A72 has only
+2 cores, so a baseline+challenger pair there can't also carry a duplicate
+lane the way the 4 A53 cores can — run each A72 comparison twice with the
+two binaries' core assignment swapped, per the rule below.
+
+Rule for all of these, repeated from the brief: keep a baseline lane on
+each cluster, compare A72 lanes only within the same race, and swap lanes
+if an A72 result is under ~2%.
+
+**1. `search_eval_1` independent-scratch revert** (task 1 —
+`docs/optimization-results.md` "The minimal repro"). `llvm-mca` predicts a
+small win, bigger on the A72; the only hard measurement so far (x86) says
+it loses. Needs the Rock to settle which one applies to ARM.
+
+```sh
+# build (from src/, after `make clean` each time):
+make pgo-build CC=gcc ARCH=armv8-a+crc && mv ../bin/lEdax-armv8-a+crc ../bin/lEdax-evalbase
+make clean
+make pgo-build CC=gcc ARCH=armv8-a+crc DFLAGS=-DSEARCH_EVAL_1_INDEPENDENT_SCRATCH=1 && mv ../bin/lEdax-armv8-a+crc ../bin/lEdax-evalindep
+cp ../bin/lEdax-evalbase ../bin/lEdax-evalbase-dup
+cp ../bin/lEdax-evalindep ../bin/lEdax-evalindep-dup
+
+# A53 (4 cores), both workloads, a few minutes each:
+bench/race.sh -d 22 -p problem/bench-midgame.obf -r 3 -c "0 1 2 3" lEdax-evalbase lEdax-evalbase-dup lEdax-evalindep lEdax-evalindep-dup
+bench/race.sh -d 60 -p problem/fforum-40-59.obf  -r 3 -c "0 1 2 3" lEdax-evalbase lEdax-evalbase-dup lEdax-evalindep lEdax-evalindep-dup
+
+# A72 (2 cores): run both orderings, both workloads
+bench/race.sh -d 22 -p problem/bench-midgame.obf -r 3 -c "4 5" lEdax-evalbase lEdax-evalindep
+bench/race.sh -d 22 -p problem/bench-midgame.obf -r 3 -c "4 5" lEdax-evalindep lEdax-evalbase
+bench/race.sh -d 60 -p problem/fforum-40-59.obf  -r 3 -c "4 5" lEdax-evalbase lEdax-evalindep
+bench/race.sh -d 60 -p problem/fforum-40-59.obf  -r 3 -c "4 5" lEdax-evalindep lEdax-evalbase
+```
+
+**2. `COUNT_LAST_FLIP=PLAIN` for the clamped corner** (task 3 —
+`docs/optimization-results.md` "Pinning down the clamped corner's low
+IPC"). The ARM default (`KINDERGARTEN`) dispatches through a per-square
+function-pointer table; `PLAIN` doesn't. `llvm-mca` predicts a large win on
+the endgame shape specifically (negligible on the midgame shape, already
+known). Node-count-preserving.
+
+```sh
+make pgo-build CC=gcc ARCH=armv8-a+crc && mv ../bin/lEdax-armv8-a+crc ../bin/lEdax-clfbase
+make clean
+make pgo-build CC=gcc ARCH=armv8-a+crc DFLAGS=-DCOUNT_LAST_FLIP=3 && mv ../bin/lEdax-armv8-a+crc ../bin/lEdax-clfplain
+cp ../bin/lEdax-clfbase ../bin/lEdax-clfbase-dup
+cp ../bin/lEdax-clfplain ../bin/lEdax-clfplain-dup
+
+bench/race.sh -d 60 -p problem/fforum-40-59.obf  -r 3 -c "0 1 2 3" lEdax-clfbase lEdax-clfbase-dup lEdax-clfplain lEdax-clfplain-dup
+bench/race.sh -d 22 -p problem/bench-midgame.obf -r 3 -c "0 1 2 3" lEdax-clfbase lEdax-clfbase-dup lEdax-clfplain lEdax-clfplain-dup
+
+bench/race.sh -d 60 -p problem/fforum-40-59.obf -r 3 -c "4 5" lEdax-clfbase lEdax-clfplain
+bench/race.sh -d 60 -p problem/fforum-40-59.obf -r 3 -c "4 5" lEdax-clfplain lEdax-clfbase
+```
+
+**3. `MOVE_GENERATOR` pre-screen** (task 4 —
+`docs/arm-tuning.md` priority 4's "Pre-screened under `llvm-mca`"). Default
+(`NEON_BITSCAN`, 14) vs the two `llvm-mca` challengers: `KINDERGARTEN` (1,
+largest predicted upside on both clusters) and `NEON_RBIT` (17, best NEON
+variant). Author's own A76 ranking put the default first; `llvm-mca` puts
+it last among these three on both RK3399 clusters — this is the race that
+actually decides it.
+
+```sh
+make pgo-build CC=gcc ARCH=armv8-a+crc && mv ../bin/lEdax-armv8-a+crc ../bin/lEdax-mgbase
+make clean
+make pgo-build CC=gcc ARCH=armv8-a+crc DFLAGS=-DMOVE_GENERATOR=1  && mv ../bin/lEdax-armv8-a+crc ../bin/lEdax-mgkinder
+make clean
+make pgo-build CC=gcc ARCH=armv8-a+crc DFLAGS=-DMOVE_GENERATOR=17 && mv ../bin/lEdax-armv8-a+crc ../bin/lEdax-mgrbit
+cp ../bin/lEdax-mgbase ../bin/lEdax-mgbase-dup
+
+# A53 (4 cores): default gets a duplicate for the noise floor; both challengers in the same race
+bench/race.sh -d 60 -p problem/fforum-40-59.obf  -r 3 -c "0 1 2 3" lEdax-mgbase lEdax-mgbase-dup lEdax-mgkinder lEdax-mgrbit
+bench/race.sh -d 22 -p problem/bench-midgame.obf -r 3 -c "0 1 2 3" lEdax-mgbase lEdax-mgbase-dup lEdax-mgkinder lEdax-mgrbit
+
+# A72 (2 cores): pairwise, both orderings, both challengers
+bench/race.sh -d 60 -p problem/fforum-40-59.obf -r 3 -c "4 5" lEdax-mgbase lEdax-mgkinder
+bench/race.sh -d 60 -p problem/fforum-40-59.obf -r 3 -c "4 5" lEdax-mgkinder lEdax-mgbase
+bench/race.sh -d 60 -p problem/fforum-40-59.obf -r 3 -c "4 5" lEdax-mgbase lEdax-mgrbit
+bench/race.sh -d 60 -p problem/fforum-40-59.obf -r 3 -c "4 5" lEdax-mgrbit lEdax-mgbase
+```
+
+Not on this list: the two search-altering hash experiments (bucket-aligned
+indexing, Zobrist hash code) are already conclusively settled on x86 —
+bucket alignment is a net loss (more nodes, more time), and the Zobrist
+implementation measured is deliberately not the fast version, so neither
+has anything to gain from Rock time. See
+`docs/optimization-results.md`'s "Search-altering hash experiments" if that
+changes (e.g. a real incremental Zobrist gets built later).
+
 ## Sandbox tooling to add to `.box/Dockerfile`
 
 Ranked by what each would actually unlock. All four are now baked into the
@@ -74,24 +173,23 @@ the endgame solver first (`solve_2` alone is 24-31% of clamped-corner samples,
 and that corner is >90% of production CPU), then `eval_sum` and the
 `search_eval_1` move loop for the midgame corner.
 
-**Tried and not yet working:** extracting `solve_2`'s own disassembly from a
-`BUILD=profile` (`-O2 -fno-inline-functions`, no LTO) aarch64 object via
-`aarch64-linux-gnu-objdump` and feeding it to `llvm-mca` directly. The
-disassembly comes out fine, but its branch targets are raw hex addresses
-(`b.eq 2eec4`), not reassemblable labels, so `llvm-mca` can't take it as-is.
-Either patch the targets into local labels (`sed` can do it: the targets are
-exactly the hex numbers that also appear as `<addr>:` lines in the same
-listing) or — better — lift `solve_1`/`solve_2` into a standalone freestanding
-TU the way `docs/arm-tuning.md`'s "Verifying in the sandbox" section 2 does
-for the NEON flip generators, so the compiler controls real basic blocks
-instead of us reverse-engineering them from a listing. Next session: do that
-lift, then run `llvm-mca -mtriple=aarch64 -mcpu=cortex-a53` (and `-a72`) on it
-and compare against an x86 Zen `-mcpu=` model of the same function to see
-whether the clamped corner's low IPC (measured 1.47 on x86 Zen, against ~2.0
-in the midgame corner — see "The clamped corner's own profile" in
-`docs/optimization-results.md`) is a latency-chain property of
-`flip()`/`count_last_flip()` that transfers to ARM, or an x86-specific
-scheduling artifact.
+**Resolved.** Feeding raw `objdump` disassembly to `llvm-mca` directly
+failed as described (raw hex branch targets, not reassemblable labels) —
+the fix was both options named above: lift `solve_1`/`solve_2` into a
+standalone freestanding TU (same technique as the NEON flip generators,
+compiled through a real `-flto` link so the inlining shape matches the
+real binary — verified via `nm`/`objdump` on `lEdax-x86-64-v3` itself), and
+write the address-to-label rewrite for when `objdump` output is still what
+you have. One wrinkle past what this note anticipated: AArch64 disassembly
+uses `#` as the immediate prefix, not a comment marker — the x86-correct
+"strip trailing `#...`" step corrupts every ARM immediate; comments there
+are `//`. Full writeup, including whether the low IPC transfers to ARM:
+`docs/optimization-results.md`, "Pinning down the clamped corner's low
+IPC". Short answer: partially — `solve_2`'s own branches cost the same on
+x86 and (by construction) ARM, but ARM's *default* `flip()`/
+`count_last_flip()` variants add a real indirect-dispatch cost x86's
+defaults don't pay at all, which is likely a bigger lever than the
+dependency chain itself.
 
 ## Upstream's node-count and per-node regressions: both are one commit
 
@@ -131,101 +229,78 @@ per-function statistics breakdown and the per-node x86 timing, are in
   slower**, not faster — confirming the author's own "slower on zen3" code
   comment generalises to this Zen generation too. Correctly disabled; not a
   regression.
-* **Likely locus, not proven:** `perf stat` on production vs `786421f` at
-  `-d 26` shows master doing ~19.5% *fewer* instructions per node but with
-  IPC down ~22% and L1-dcache-misses and branch-misses both *flat or better*
-  per node — i.e. not a cache or branch-prediction regression, but something
-  latency/dependency-chain shaped. The leading suspect is `search_eval_1`'s
-  conversion from building an independent local `Eval` copy per candidate
-  move (old) to mutating-and-restoring the shared `search->eval` in place
-  (`eval_update`/`eval_accumulate`/`eval_restore`, new), which serialises
-  what used to be independent per-move work. Not confirmed with a minimal
-  repro inside the time available — next session, construct one (patch just
-  that loop to use an independent local copy again, keeping everything else
-  on the new API, and re-race) before trusting this story further.
+* **Tested, not confirmed as the x86 cause.** Built the minimal repro this
+  item called for: `search_eval_1`'s move loop patched to write into one
+  stack-local `Feature` reused per node, exactly the pre-4.6 "independent
+  `Eval Ev;`" shape, gated behind `-DSEARCH_EVAL_1_INDEPENDENT_SCRATCH=1`
+  (default 0). Result is the opposite of the hypothesis on x86: the
+  independent-scratch version is **consistently slower** (+1.5 to +4.3%
+  on the midgame workload, well outside the ~0.2-2% noise floor), so it is
+  not the x86 per-node regression's cause after all. `llvm-mca` on the
+  NEON path predicts the *opposite* sign on ARM — a small win, bigger on
+  the A72 — but far smaller than the background +7%/+3% figures, which
+  bundle other effects this one change doesn't touch. Full writeup and the
+  exact Rock race to settle the ARM question:
+  `docs/optimization-results.md`, "The minimal repro: not the x86 cause,
+  ARM still open".
 
-## PGO on the Rock
+## PGO on the Rock — settled, shipped build identified
 
-PGO is the largest single win measured and needs no code review. In the
-midgame corner it is -4.9% on top of the source changes (-12.72% cumulative at
-`-d 32`). In the clamped corner it brings the final build to -7.91% (range -5.8
-to -9.6) at `-d 39`. `bench/pgo-workload.sh` trains on both shapes of the real
-workload rather than on the Makefile's mix of `-bench`, an exact endgame solve
-and book autoplay. Its endgame shape runs first and is weighted heaviest
-(fforum-20-39 and fforum-1-19), followed by `bench-midgame.obf` at `-d 22`.
+**Resolved by the 2026-11-30 Rock session.** PGO is the single biggest win
+measured anywhere in this project: gcc + PGO, generic `armv8-a+crc` tuning,
+is ~-7% on the A53 endgame shape (>90% of production CPU) and ~-3% on the
+midgame shape. clang stays out — it loses the midgame to plain, unPGO'd
+gcc, even with clang's own PGO applied. Full numbers:
+`docs/optimization-results.md`, "Rock session 2026-11-30".
 
-Two routes, and the cheap one probably suffices:
+**The training route to use: qemu, in this sandbox, no Rock time at all.**
+`bench/pgo-aarch64.sh` scripts the whole thing — instrumented static
+`aarch64-linux-gnu-gcc` build, trained under `qemu-aarch64` on
+`bench/pgo-workload.sh`'s three runs (endgame shape weighted heaviest, then
+midgame), rebuilt with the profile — and verifies the result under qemu
+before handing you a binary (zero erroneous moves/scores, node counts and
+move/score choices identical to an x86 build). Measured to match native
+Rock training almost exactly (gcc 15 qemu-trained: -3.1/-3.3% midgame,
+-7.0/-6.8% endgame; gcc 10 native-trained: -3.5/-3.2%, -6.3/-6.7%).
 
-* **Native on the Rock.** Run `bench/pgo-workload.sh armv8-a+crc` there.
-  Strictly the most accurate, because it profiles every function including the
-  NEON-only ones. Slow: the training run is a search, and the Rock is perhaps
-  5-8x slower than the dev box. The endgame runs are fixed-cost exact
-  solves. If time is short, lower the midgame run's `-d 22`: it is set that low
-  purely for speed, and it exercises the same code paths.
-* **Train on x86, build on ARM — verified to work.** A clang profile records
-  branch and call frequencies keyed by function, and this search is
-  deterministic: node counts are bit-identical between the x86 and ARM builds,
-  so the same positions take the same branches. Measured: feeding the
-  x86-generated `.profdata` into an aarch64 compile reports only **6 of 833
-  functions mismatched**, and **355 of 749** common text symbols change under
-  it, including every hot search function (`search_eval_1`, `search_eval_2`,
-  `NWS_shallow`, `NWS_midgame`, `hash_get`, `movelist_sort`, `hash_store`,
-  `search_ETC_NWS`, `solve_3`).
-
-      # on the dev box
-      bench/pgo-workload.sh x86-64-v3          # leaves src/edax-workload.profdata
-      # on the Rock, same source tree, same clang major version
-      make build ARCH=armv8-a+crc \
-           DFLAGS="-fprofile-instr-use=/path/to/edax-workload.profdata \
-                   -Wno-profile-instr-out-of-date"
-
-  What the 6 mismatches cost: they are exactly the functions with
-  arch-divergent `#ifdef` bodies — `get_moves`, `eval_update` and
-  `movelist_evaluate_fast` were measured as unchanged in size under the
-  cross-arch profile, i.e. they keep correct code but lose layout tuning.
-  `movelist_evaluate_fast` is 4.2% of runtime, the other two are small and
-  mostly straight-line, so the loss is probably minor — but that is an
-  estimate, not a measurement. Native training covers them; this route does
-  not.
-
-  Requires the same source tree and the same clang major version on both
-  sides, or the mismatch count will climb.
-
-* **Train on ARM under qemu, in the sandbox — now possible (`edax-sandbox:3`).**
-  The image carries clang's aarch64 profile runtime, so
-  `clang --target=aarch64-linux-gnu -fprofile-instr-generate` links and the
-  instrumented binary trains under `qemu-aarch64` (verified: a short
-  `fforum-1-19` run gives a mergeable `.profdata`). Profile counts are exact
-  under emulation, so this should cover the 6 arch-divergent functions the x86
-  profile misses, without spending Rock time on training. Same clang-major
-  caveat when building with it on the Rock. For gcc (preferred on the Rock):
-  the cross gcc 15 ships `libgcov` and a static `libc.a`, so
-  `-fprofile-generate`/`-fprofile-use` plus `-static` gives a binary built and
-  trained here that runs on the Rock regardless of its glibc. `.gcda` files are
-  tied to the gcc version, so they can't be fed to the Rock's gcc 10.
-
-  Caveat: the 6/833 and 355/749 figures were measured (`7f07d60`) before
-  `bench/pgo-workload.sh` gained its endgame training runs (`001fc77`), and
-  before solve_5/solve_6 existed. Re-measure them with the current script
-  before relying on them.
+The clang-profile cross-arch route this section used to describe (train an
+x86 clang profile, feed its `.profdata` into an aarch64 clang build) is
+superseded by the above and not worth re-measuring: it only ever existed
+because the sandbox had no aarch64 gcc, which is no longer true, and it
+targets clang, which the Rock session ruled out as the shipping compiler
+regardless of training route.
 
 ## Deferred optimisations
 
 Measured or analysed but not applied, with the reason.
 
-* **Bucket-aligned hash indexing** (`hash_code & hash_mask & ~3ull`). A 4-way
-  bucket is 96 bytes at an arbitrary multiple-of-24 offset, so it spans 3
-  cache lines for 3 of the 8 possible alignments (2.375 on average). Aligning
-  the bucket base makes it exactly 2 always, with no extra memory and only 2
-  prefetches needed instead of 3. Changes the entry-to-bucket mapping, so node
-  counts change: belongs with the search-altering experiments and must be
-  measured for playing strength as well as speed.
-* **`madvise(MADV_HUGEPAGE)` on the 52.7 MB weight table.** 47 random accesses
-  across a 452 KB slice touch ~110 4 KB pages, far beyond any L1 TLB, so huge
-  pages should help. Unmeasurable in this sandbox: `madvise(MADV_HUGEPAGE)`
-  returns `EINVAL` and `/proc/meminfo` reports no `AnonHugePages`. On the Rock,
-  try `echo always > /sys/kernel/mm/transparent_hugepage/enabled` first — it
-  needs no code change at all.
+* **Bucket-aligned hash indexing and Zobrist-style hash code — both
+  measured this session, both search-altering, neither adopted.** Bucket
+  alignment (`hash_code & hash_mask & ~(HASH_N_WAY-1)`, gated
+  `HASH_BUCKET_ALIGNED=1`) makes a probe span exactly 2 cache lines always
+  instead of 2.375 on average, but on x86 it's a **net loss**: +2.8% nodes
+  and correspondingly worse time on the endgame workload (the clamped
+  corner isn't cache-miss bound per this doc's own earlier measurement, so
+  there was no cache-miss problem for 2-vs-2.375 lines to fix), no change
+  on the midgame workload. A from-scratch Zobrist hash (gated
+  `HASH_CODE_ZOBRIST=1`) barely moves the collision pattern either way
+  (node counts within 0.03%) — `crc32c_u64` was already distributing about
+  as well — and is not the *incremental* version this item originally
+  asked for (that needs threading an XOR update through every move-make/
+  unmake path, out of scope this session; what's measured is deliberately
+  a slower-by-construction from-scratch recompute, used only to answer the
+  collision-pattern question). Strength check (erroneous move/score counts
+  at a fixed *selective* depth, not an exact solve) found no detectable
+  difference for either change, with explicit caveats on what a 39-position
+  root-move-only check can and can't show. Full writeup:
+  `docs/optimization-results.md`, "Search-altering hash experiments".
+* **`madvise(MADV_HUGEPAGE)` / transparent huge pages on the 52.7 MB weight
+  table — settled, nothing to do.** Unmeasurable in this sandbox
+  (`madvise(MADV_HUGEPAGE)` returns `EINVAL`), and the 2026-11-30 Rock
+  session confirmed rock-30's kernel has no
+  `/sys/kernel/mm/transparent_hugepage` at all — not a sandbox limitation,
+  the actual target has no THP to enable. Dead end on this hardware; drop
+  it unless the Rock's kernel config changes.
 * **Relaxing the per-node `_Atomic Stop` acquire load** when
   `allow_node_splitting` is false. On ARMv8.0-A that is an `LDAR` per node:
   cheaper than the per-node mutexes already removed, but not free. Needs a
@@ -236,10 +311,6 @@ Measured or analysed but not applied, with the reason.
   timestamp changes which value is compared against a freshly-raised
   `time.extra`. With ~97% of clock probes already gone the remaining gain is
   noise.
-* **Zobrist-style incrementally-updatable hash code.** `board_get_hash_code()`
-  calls `crc32c_u64` twice per call at essentially every node; a Zobrist hash
-  would make that nearly free. It changes which positions collide in the
-  table, so node counts change — search-altering, needs a strength check.
 * **Re-folding the weight table to quarter its footprint** (the weights are
   unpacked 4x at load time, 13.3 MB on disk -> 52.7 MB resident, to avoid
   computing a symmetry-folded index). **Do not do this.** It was the obvious
