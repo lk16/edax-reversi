@@ -26,7 +26,10 @@
 # prints its sha256. The deploy decision is the user's.
 set -eu
 OUT=${1:-lEdax-aarch64-pgo}
-CC=aarch64-linux-gnu-gcc
+CC=${CC:-aarch64-linux-gnu-gcc}
+# RUN= (empty) runs the binary directly: a native aarch64 build, e.g. the arm64
+# stage of a multi-arch docker build, which is itself under emulation.
+RUN=${RUN-qemu-aarch64}
 ARCH=armv8-a+crc
 
 cd "$(dirname "$0")/.."
@@ -50,10 +53,10 @@ echo "== instrumenting ($CC, $ARCH)"
 # cells, >90% of production CPU) first and weighted heaviest, then the
 # midgame shape. Run under qemu-aarch64; the static binary needs no -L.
 echo "== training under qemu-aarch64 on the endgame shape"
-(cd "$BIN" && qemu-aarch64 ./"$OUT" -solve problem/fforum-20-39.obf -n 1 -l 60 >/dev/null)
-(cd "$BIN" && qemu-aarch64 ./"$OUT" -solve problem/fforum-1-19.obf -n 1 -l 60 >/dev/null)
+(cd "$BIN" && $RUN ./"$OUT" -solve problem/fforum-20-39.obf -n 1 -l 60 >/dev/null)
+(cd "$BIN" && $RUN ./"$OUT" -solve problem/fforum-1-19.obf -n 1 -l 60 >/dev/null)
 echo "== training under qemu-aarch64 on the midgame shape"
-(cd "$BIN" && qemu-aarch64 ./"$OUT" \
+(cd "$BIN" && $RUN ./"$OUT" \
 	-solve problem/bench-midgame.obf -d 22 -selectivity 0 -n 1 -h 21 -l 60 >/dev/null)
 
 echo "== rebuilding with the profile"
@@ -67,7 +70,7 @@ echo "== verifying under qemu-aarch64"
 fail=0
 
 for f in fforum-1-19 fforum-20-39; do
-	out=$(cd "$BIN" && qemu-aarch64 ./"$OUT" -solve problem/"$f".obf -n 1 -l 60 2>&1)
+	out=$(cd "$BIN" && $RUN ./"$OUT" -solve problem/"$f".obf -n 1 -l 60 2>&1)
 	# obftest.c's obf_test() only prints an "N erroneous move; N erroneous
 	# score" line when n_bad_move + n_bad_score > 0 -- silence IS the zero
 	# result (see docs/optimization-results.md's correctness gate table).
@@ -83,7 +86,7 @@ done
 ref=${PGO_AARCH64_X86_REF:-$BIN/lEdax-x86-64-v3}
 if [ -x "$ref" ]; then
 	for f in fforum-1-19 fforum-20-39; do
-		arm_n=$(cd "$BIN" && qemu-aarch64 ./"$OUT" -solve problem/"$f".obf -n 1 -l 60 2>/dev/null \
+		arm_n=$(cd "$BIN" && $RUN ./"$OUT" -solve problem/"$f".obf -n 1 -l 60 2>/dev/null \
 			| grep -E 'nodes in' | tail -1 | sed -E 's/.*: *([0-9]+) nodes in.*/\1/')
 		x86_n=$(cd "$BIN" && "$ref" -solve problem/"$f".obf -n 1 -l 60 2>/dev/null \
 			| grep -E 'nodes in' | tail -1 | sed -E 's/.*: *([0-9]+) nodes in.*/\1/')
@@ -103,7 +106,7 @@ if [ -x "$ref" ]; then
 			{ print }
 		'
 	}
-	arm_out=$(cd "$BIN" && qemu-aarch64 ./"$OUT" -solve problem/bench-midgame.obf -d 14 -n 1 -l 60 2>/dev/null | normalize)
+	arm_out=$(cd "$BIN" && $RUN ./"$OUT" -solve problem/bench-midgame.obf -d 14 -n 1 -l 60 2>/dev/null | normalize)
 	x86_out=$(cd "$BIN" && "$ref" -solve problem/bench-midgame.obf -d 14 -n 1 -l 60 2>/dev/null | normalize)
 	if [ "$arm_out" = "$x86_out" ]; then
 		echo "   bench-midgame.obf -d 14: moves/scores/node-counts identical to the x86 build"
