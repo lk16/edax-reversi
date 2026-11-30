@@ -1,71 +1,133 @@
-# Sandbox task: find what upstream cost us on ARM, then optimise further
+# Sandbox task: the per-node slowdown, a deployable ARM build, and the endgame solver
 
 Work on a new branch from `box-config`. Do not push, do not merge.
 
-## Background (measured 2026-11-28 on a real Rock, rock-30)
+## Background
 
-Production (flippy workers) runs edax `00f132f` (2024-09-01), built with gcc 12,
-`ARCH=arm`. Each worker is one single-threaded edax process (`-n 1 -h 21`) on one
-core, six per board. RK3399 = 4x Cortex-A53 @1008 MHz + 2x Cortex-A72 @1512 MHz.
+Production (flippy workers) runs edax `00f132f` (2024-09-01), gcc 12, `ARCH=arm`: one
+single-threaded edax (`-n 1 -h 21`) per core, six per board, on an RK3399 (4x
+Cortex-A53 @1008 MHz + 2x Cortex-A72 @1512 MHz). The work is `-d 32..39
+-selectivity 0` from 12-30 disc positions. The *clamped* cells (`depth >= 64 -
+discs`) are exact solves and >90% of production CPU, so the **endgame solver
+matters most**. Read `docs/optimization-results.md` (headline, the upstream
+regression, "The clamped corner's own profile" and "Rock session 2026-11-30") and
+`docs/TODO.md` before starting.
 
-`bench/race.sh -d 26 -r 3 -c "0 1 2 3 4 5"` on `bench-midgame.obf`, gcc 10 builds:
+What is settled, do not redo:
 
-| step | A53 | A72 |
-|---|---|---|
-| production `00f132f` | 581 s | 245.5 s |
-| current `master` `786421f` (= origin/master) | 634 s (+9.2%) | 279 s (+13.6%) |
-| `box-config` (our changes on master) | 555 s (-12.5% vs master) | 245 s (-12.1%) |
-| net vs production | -3.9% | ~0% |
+* Upstream's +6% nodes and its x86 per-node slowdown (~2.7%) are both entirely inside
+  one squashed commit, `4bd04dc` ("version 4.6"). Deliberate; not to be reverted.
+* Every ARM code path is verified correct under qemu.
+* On the Rock (2026-11-30): gcc + PGO is the build to ship (~-7% A53 endgame, ~-3%
+  midgame). No `-mtune` helps; CRC32 is ~2%; clang loses even with PGO. A **gcc 15
+  profile trained under qemu matches native PGO**, so ARM PGO builds can be made
+  entirely here.
+* Leaf-eval layout/cache work is a dead end (not cache-bound). Re-measuring the 6/833
+  cross-arch PGO mismatch and the gcc `-mcpu` spill check are obsolete.
 
-Two separate upstream effects in the 101 commits `00f132f..786421f`:
-1. **Master searches 6% more nodes** (1,100,240,321 vs 1,038,204,395 at `-d 26`).
-2. **Master is also slower per node** on ARM.
+Measurement rules: `bench/race.sh` only (simultaneous, pinned, with a duplicate
+baseline lane for the noise floor; sequential timing is useless here, see
+`bench/README.md`). Short workloads: endgame `-p problem/fforum-40-59.obf -d 60`
+(stand-in for `bench-high -d 39`, validated: same PGO response) and midgame
+`bench-midgame.obf -d 22`; use `bench-high` only to confirm a final result. qemu
+timings mean nothing: under qemu, check correctness only. Node counts are identical
+on x86 and ARM. Every change keeps node counts identical unless flagged
+search-altering.
 
-Our changes recover about 12% on ARM, but upstream's 9-14% loss eats nearly all of
-it. Also: clang-16 was ~7% slower than gcc on the A53s, so judge with gcc builds.
-ARM node counts equal x86 exactly, so node counts can be checked on x86.
+## Task 1: is the per-node slowdown the in-place eval in `search_eval_1`? (sandbox)
 
-## Task 1: bisect the node-count change (exact, deterministic)
+`4bd04dc` switched `search_eval_1` from building an independent local `Eval` copy
+per candidate move to mutating and restoring the shared `search->eval` in place
+(`eval_update`/`eval_accumulate`/`eval_restore`). `perf stat` showed fewer
+instructions per node but ~22% lower IPC, with flat cache and branch misses, i.e.
+dependency-chain shaped. Test it: patch just that loop back to an independent copy
+per move, keeping the rest of the new API; check node counts are unchanged; race
+against the current build on both workloads. If it wins, keep it. Either way, use
+`llvm-mca -mcpu=cortex-a53` / `cortex-a72` on both versions of the loop, to predict
+whether the effect is larger on ARM (the Rock suggested ~+7% per node on the A72
+vs ~+3% on the A53). Produce the exact Rock race command that would confirm it.
 
-`git bisect` over `00f132f..786421f` on the node count of
-`bin/problem/bench-midgame.obf` at a shallow depth (e.g. `-d 14`, where production
-gives 8,326,687 and master 8,431,422; confirm at `-d 18` too). Expect more than one
-change; bisect each step. Older commits use a different Makefile (`COMP=gcc
-ARCH=x64`). For every node-changing commit, report: hash, message, what it changes in
-the search, and whether it looks like a deliberate strength trade or an accident.
-Do not revert anything that looks deliberate; flag it.
+## Task 2: a deployable ARM build (sandbox)
 
-## Task 2: find the per-node slowdown
+Turn the gcc 15 static PGO build into a script, e.g. `bench/pgo-aarch64.sh`: build
+instrumented with `aarch64-linux-gnu-gcc` (same flags as the Makefile's gcc
+`optimize` build, `-march=armv8-a+crc`, `-static`, `-fprofile-generate=DIR
+-fprofile-update=single`), train under `qemu-aarch64` on the same three runs as
+`bench/pgo-workload.sh`, rebuild with `-fprofile-use=DIR -fprofile-correction`. The
+throwaway version of this is reproduced at the end of this file. Then verify the
+result under qemu: zero erroneous moves or scores on `fforum-1-19` and
+`fforum-20-39` at `-n 1 -l 60`, node counts equal to the x86 build, and identical
+output to the x86 build on `bench-midgame.obf -d 14`. Record its sha256. Do not
+deploy anything; the deploy decision is the user's.
 
-Compare nodes/s per upstream commit range on x86 (gcc, pinned `taskset`, the
-simultaneous `race.sh` protocol, a duplicate baseline lane for the noise floor;
-read `bench/README.md` first: sequential timing is useless here). If a range is
-slower per node on x86 too, narrow it. If x86 shows nothing, say the slowdown is
-likely ARM-specific and list candidate commits for the next Rock session, and use
-`llvm-mca -mtriple=aarch64 -mcpu=cortex-a53` on the suspect hot functions.
+## Task 3: why the clamped corner has low IPC (sandbox)
 
-## Task 3: verify the ARM code paths (now possible)
+The endgame solver runs at IPC 1.47 vs ~2.0 in the midgame (x86); `solve_2` alone is
+~24% of clamped-corner samples.
 
-The image now has an aarch64 cross toolchain and qemu. Build with
-`aarch64-linux-gnu-gcc ... -march=armv8-a+crc` and run with
-`qemu-aarch64 -L /usr/aarch64-linux-gnu ./bin`. Differential-test node counts and
-scores against x86 for `MOVE_GENERATOR` 14-17, `COUNT_LAST_FLIP` 11/12 and the two
-disabled NEON blocks in `board.c` (`#elif 0 && ... __ARM_NEON`). qemu timings mean
-nothing; correctness only.
+* **callgrind** on `bench-high.obf` (or one position of it) for exact
+  per-function and per-line attribution of `solve_2`..`solve_6`, `flip()` and
+  `count_last_flip()`.
+* **llvm-mca**: lift `solve_1`/`solve_2` (and `count_last_flip`) into a standalone
+  freestanding C file the way `docs/arm-tuning.md` "Verifying in the sandbox"
+  section 2 does for the NEON flip generators, then run `llvm-mca
+  -mtriple=aarch64 -mcpu=cortex-a53`, `-mcpu=cortex-a72` and an x86
+  `-mcpu=znver2` model on it. (Feeding objdump output to llvm-mca failed: its
+  branch targets are raw addresses.) Find the critical dependency chain and say
+  whether it carries over to ARM.
+* If that points at a change that keeps node counts identical, implement it and
+  race it on the endgame workload (x86), then add it to the Rock list.
 
-## Task 4: further optimisation, profiler-driven
+## Task 4: pre-screen `MOVE_GENERATOR` variants for the A53 (partial: Rock ranks)
 
-Use the tools now in the image for any new optimisation, not guesswork:
-`valgrind --tool=cachegrind` / `callgrind` (deterministic; RK3399 geometry:
-`--D1=32768,4,64 --LL=524288,16,64`), `perf` (hardware counters may be blocked in
-the VM: check `perf stat -e cycles true`; fall back to `bench/sampler-hr.c`),
-`llvm-mca` for A53/A72 scheduling, `gdb`. Prioritise the **endgame solver**: in
-the clamped cells (`depth >= 64 - discs`, `bin/problem/bench-high.obf`) it is 66%
-of nodes, and those cells are >90% of production CPU. Every change must keep node
-counts identical unless explicitly flagged as search-altering.
+All six ARM variants are verified correct. Only the Rock can rank them, so here just
+narrow the field: `llvm-mca` on each variant's `flip()` for cortex-a53 and
+cortex-a72, and pick at most three for one Rock race (the current default as
+baseline). Note that the author's ranking was measured on an A76.
+
+## Task 5: the two search-altering hash changes (partial)
+
+* Bucket-aligned hash indexing (`hash_code & hash_mask & ~3ull`, so a 4-way bucket
+  spans 2 cache lines, not 2.375 on average).
+* A Zobrist-style incrementally updated hash code instead of two `crc32c_u64` per
+  call to `board_get_hash_code()`.
+
+Both change which positions collide in the table, so node counts change. Measure
+here: node counts and race time on both workloads (x86). Speed per node is not the
+metric: total time to finish the same search is. Strength: there is no network,
+so no cutechess or opening books from outside. Propose and run the cheapest
+credible check you can do with the sandbox's own tools (e.g. erroneous move and
+score counts on the `fforum` sets at fixed selective depth, or edax self-play if
+it can be driven between two binaries), and say how much it can and cannot show.
+Keep these on a separate commit, clearly flagged search-altering.
+
+## Task 6: clean up the docs (sandbox)
+
+`docs/arm-tuning.md` is stale: it says there is no aarch64 gcc and that tuning, PGO
+and gcc are unmeasured; its summary table should now say what the Rock showed.
+Prune `docs/TODO.md` of settled items (huge pages: rock-30's kernel has no THP;
+cross-arch PGO mismatch; the `-mcpu` spill) and fold in this session's results.
 
 ## Deliverables
 
-Commits with measurements in the messages; update `docs/TODO.md` and
-`docs/optimization-results.md` (its "Not done" leaf-eval item at the end is
-stale). End with a short list of what needs the next Rock session to measure.
+Commits with measurements in the messages. End with the list of Rock races the
+next Rock session should run, each as an exact `bench/race.sh` command with the
+binaries it needs, kept short (the workloads above, `-r 3`, a few minutes each).
+A Rock race must keep a baseline lane on each cluster, compare A72 lanes only
+within the same race, and swap lanes if an A72 result is under ~2%.
+
+### Reference: the throwaway gcc 15 PGO build (run inside the sandbox image)
+
+    cd src
+    CC=aarch64-linux-gnu-gcc
+    F="-std=c17 -W -Wall -Wextra -pipe -D_GNU_SOURCE=1 -Ofast -fwhole-program -flto=auto
+       -fomit-frame-pointer -DNDEBUG -march=armv8-a+crc -static"
+    $CC $F -fprofile-generate=/tmp/pgo15 -fprofile-update=single all.c -o ../bin/a64 -lm -lrt -lpthread
+    cd ../bin
+    for a in "problem/fforum-20-39.obf" "problem/fforum-1-19.obf" \
+             "problem/bench-midgame.obf -d 22 -selectivity 0 -h 21"; do
+        qemu-aarch64 ./a64 -solve $a -n 1 -l 60 >/dev/null
+    done
+    cd ../src
+    $CC $F -fprofile-use=/tmp/pgo15 -fprofile-correction -Wno-missing-profile all.c \
+        -o ../bin/a64 -lm -lrt -lpthread
