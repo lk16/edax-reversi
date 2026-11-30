@@ -18,9 +18,9 @@ it says otherwise.
 
 ## Sandbox tooling to add to `.box/Dockerfile`
 
-Ranked by what each would actually unlock. The sandbox currently has no
-perf, gdb or valgrind, and the apt mirrors return 403 for anything not already
-cached, so these have to be baked into the image.
+Ranked by what each would actually unlock. All four are now baked into the
+image (`edax-sandbox:2`, plus the aarch64 clang profile runtime in `:3`); the
+apt mirrors return 403 inside the sandbox, so anything new has to go there too.
 
 1. **`valgrind`** — the highest-value item, because cachegrind is a *simulator*:
    no privileges, no hardware counters, fully deterministic, and the cache
@@ -190,6 +190,19 @@ Two routes, and the cheap one probably suffices:
 
   Requires the same source tree and the same clang major version on both
   sides, or the mismatch count will climb.
+
+* **Train on ARM under qemu, in the sandbox — now possible (`edax-sandbox:3`).**
+  The image carries clang's aarch64 profile runtime, so
+  `clang --target=aarch64-linux-gnu -fprofile-instr-generate` links and the
+  instrumented binary trains under `qemu-aarch64` (verified: a short
+  `fforum-1-19` run gives a mergeable `.profdata`). Profile counts are exact
+  under emulation, so this should cover the 6 arch-divergent functions the x86
+  profile misses, without spending Rock time on training. Same clang-major
+  caveat when building with it on the Rock. For gcc (preferred on the Rock):
+  the cross gcc 15 ships `libgcov` and a static `libc.a`, so
+  `-fprofile-generate`/`-fprofile-use` plus `-static` gives a binary built and
+  trained here that runs on the Rock regardless of its glibc. `.gcda` files are
+  tied to the gcc version, so they can't be fed to the Rock's gcc 10.
 
   Caveat: the 6/833 and 355/749 figures were measured (`7f07d60`) before
   `bench/pgo-workload.sh` gained its endgame training runs (`001fc77`), and

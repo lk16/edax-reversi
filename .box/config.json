@@ -8,5 +8,5 @@
   "prompt_file": "",
   "required_mounts": {},
   "root_size": "10g",
-  "template": "edax-sandbox:2"
+  "template": "edax-sandbox:3"
 }
