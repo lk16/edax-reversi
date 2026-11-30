@@ -361,6 +361,73 @@ above, which turns what used to be independent per-move work into a serial
 read-modify-restore chain on the shared `search->eval`) is recorded in
 `docs/TODO.md` as the next thing to try, not as settled.
 
+### The minimal repro: not the x86 cause, ARM still open
+
+Built the repro the previous session deferred: `search_eval_1`'s move loop
+patched to write each move's features into one stack-local `Feature`,
+reused for every move of the node, instead of into `leaf.out` =
+`eval->feature[n_empties-1]`, the slot that persists across the whole search
+tree. This is exactly what the pre-4.6 code did — `00f132f`'s `src/midgame.c`
+declares `Eval Ev;` outside the move loop too, so "independent per candidate
+move" never meant a fresh address *per move*, only a fresh address *per
+node*, reused across that node's moves. Gated behind
+`DFLAGS=-DSEARCH_EVAL_1_INDEPENDENT_SCRATCH=1` (default 0, i.e. unchanged
+behaviour byte-identical to the current build modulo the `__TIME__` banner —
+24 bytes differ, all in the version string) so the experiment stays
+reproducible without hand-editing `midgame.c` again.
+
+**Node counts identical** on `fforum-1-19.obf` (2230985) and
+`fforum-20-39.obf` (107413861) — a pure speedup/slowdown question, as
+expected (only *where* a scratch buffer lives changed, not what is computed).
+
+**x86, `bench/race.sh`, duplicate baseline lanes both sides** (this host has
+4 cores, so 4 lanes: baseline, baseline-dup, experiment, experiment-dup):
+
+| workload | noise floor (dup vs dup) | experiment vs baseline |
+|---|---:|---:|
+| midgame `bench-midgame.obf -d 22` (4 separate races, `-r 10` to `-r 15`) | 0.2-2.0% | **+1.5% to +4.3%, slower, every time** |
+| endgame `fforum-40-59.obf -d 60` (`-r 8`) | ~0.3% | -0.7% to -0.2% (no effect, inside noise) |
+
+So on x86 the independent-scratch version is **consistently slower**, not
+faster, on the workload that actually exercises `search_eval_1` (the
+endgame workload barely calls it, hence no measurable effect there either
+way). This rules out "mutating `search->eval` in place" as *the* x86
+per-node regression cause: reverting it does not recover speed on this host.
+Plausible reason, not confirmed: the shared slot lives inside the
+`eval->feature` array the compiler already has to reason about via `leaf.in`
+(a different offset into the same array), while an isolated stack scratch
+gives clang's x86 backend a genuinely separate object to schedule around —
+if anything that should *help*, so the measured loss is counterintuitive and
+not explained here.
+
+**ARM, `llvm-mca`, freestanding NEON lift** (same technique as
+`docs/arm-tuning.md` "Verifying in the sandbox" section 2 / `bench/
+check-neon.py`: `eval_features_after`'s NEON branch plus `eval_sum`, lifted
+into a standalone TU, 8 moves manually unrolled with no loop/branch so
+`llvm-mca`'s own iteration replay models real cross-move overlap instead of
+a backward branch it would have to ignore):
+
+| cpu | shared (cy/unrolled-block, `-iterations=200`) | independent scratch | Δ |
+|---|---:|---:|---:|
+| cortex-a53 | 876.0 | 872.0 | **-0.46%** (independent faster) |
+| cortex-a72 | 112.19 | 110.19 | **-1.78%** (independent faster) |
+
+`llvm-mca` predicts the *opposite* sign from the x86 measurement — a small
+win from the independent scratch, bigger on the out-of-order A72 than the
+in-order A53. That direction matches the background numbers' asymmetry (A72
++13.6% time for +6% nodes implying ≈+7% per-node; A53 +9.2% for +6% implying
+≈+3%), but the *magnitude* here (well under 2%) is far short of either
+figure — this isolates only the one mechanism named in "likely locus", not
+the whole `4bd04dc` effect (pruning-convention change, hash restructuring,
+etc. are separate and untouched by this experiment).
+
+**Verdict: not adopted.** The only hard measurement (x86 race) says this
+change loses, and the ARM number that disagrees is a static model, not a
+measurement. Left gated off by default. The Rock race that would settle it
+(one baseline lane and one experiment lane per cluster, both binaries built
+the same way — see `docs/TODO.md`'s session punch list for the exact
+command) is the next thing to run, not this change itself.
+
 ## ARM code-path correctness (aarch64 cross + qemu, now possible)
 
 The sandbox image now has a real `aarch64-linux-gnu-gcc` cross toolchain (real

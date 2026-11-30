@@ -51,12 +51,32 @@ int search_eval_0(Search *search)
  * @param alpha Alpha bound.
  * @param beta Beta bound.
  */
+/* EXPERIMENT (task 1, see docs/optimization-results.md "Likely locus for the
+ * per-node effect" / "search_eval_1 loop-carried scratch, measured"): default
+ * 0 reproduces the current (post-4bd04dc) behaviour, leaf.out pointing at the
+ * shared eval->feature[n_empties-1] slot that persists across the whole
+ * search tree. Setting it to 1 (DFLAGS=-DSEARCH_EVAL_1_INDEPENDENT_SCRATCH=1)
+ * reverts just this to one stack-local scratch reused for every move of the
+ * node, as the pre-4bd04dc "Eval Ev;" was (00f132f's src/midgame.c declares
+ * it outside the move loop too) -- the rest of the eval_leaf_begin/
+ * eval_leaf_score API is unchanged either way. Measured a clear x86 loss
+ * (+2 to +4% on the midgame workload, noise floor ~0.2-2%, no effect on the
+ * endgame workload); llvm-mca on the NEON path predicts the opposite sign on
+ * ARM, a small win (~0.5% A53, ~1.8% A72) -- hence gated, not applied, and
+ * left for a Rock race to settle. */
+#ifndef SEARCH_EVAL_1_INDEPENDENT_SCRATCH
+#define SEARCH_EVAL_1_INDEPENDENT_SCRATCH 0
+#endif
+
 int search_eval_1(Search *search, const int alpha, int beta)
 {
 	const Board *board = &search->board;
 	const uint64_t moves = board_get_moves(board);
 	Eval *eval = &search->eval;
 	EvalLeaf leaf;
+#if SEARCH_EVAL_1_INDEPENDENT_SCRATCH
+	Feature local_out;
+#endif
 	Move move;
 	int x, score, bestscore;
 	// The leaf node counter is accumulated in a local and flushed once, rather
@@ -72,6 +92,9 @@ int search_eval_1(Search *search, const int alpha, int beta)
 		bestscore = -SCORE_INF;
 		if (beta >= EVAL_MAX) beta = EVAL_MAX;
 		eval_leaf_begin(eval, &leaf, search->n_empties);
+#if SEARCH_EVAL_1_INDEPENDENT_SCRATCH
+		leaf.out = &local_out;
+#endif
 		foreach_empty (x, search->empties) {
 			if (moves & x_to_bit(x)) {
 				board_get_move(board, x, &move);
