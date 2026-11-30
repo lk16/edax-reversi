@@ -588,3 +588,44 @@ Conclusions:
 Gotchas: on the Rock, processes started with `nohup`/`setsid` die when the ssh
 session that started them ends, so keep the ssh session attached for the length
 of a race. `bench/pgo-workload.sh` needed `-lpthread` for glibc 2.31.
+
+## `bench/pgo-aarch64.sh`: the qemu-trained gcc 15 PGO build, scripted (task 2)
+
+Turned the throwaway sequence above into a reusable, self-verifying script.
+Same three steps: instrumented static `aarch64-linux-gnu-gcc` build
+(`-march=armv8-a+crc -static`, the Makefile's gcc `optimize` flags),
+trained under `qemu-aarch64` on the same three runs as
+`bench/pgo-workload.sh` (endgame shape weighted heaviest, then midgame),
+rebuilt with `-fprofile-use -fprofile-correction`.
+
+Verified under qemu (`bin/lEdax-aarch64-pgo`, sha256
+`b82b0fefdcaefa195b9dfd3397e82be5939c2b0228388fbf4638d93b1fa91ea0`):
+
+* **Zero erroneous moves/scores** on `fforum-1-19.obf` and
+  `fforum-20-39.obf` at `-n 1 -l 60` (recall from `obftest.c`: this line is
+  only *printed* when the count is nonzero, so no output is the pass).
+* **Node counts identical to the x86 build**: `fforum-1-19.obf` 2230985,
+  `fforum-20-39.obf` 107413861, both sides.
+* **Moves, scores and node counts identical to the x86 build** on
+  `bench-midgame.obf -d 14` (20 positions) -- compared after stripping the
+  version banner's build timestamp and each line's wall-time/nodes-per-second
+  columns, which obviously differ (qemu is ~20-95x slower than native, see
+  below) and were never the point.
+
+Two bugs found and fixed while building this, both worth remembering for any
+future script in this style:
+
+* **`set -e` plus a `grep` used for its absence is a trap.** `obftest.c`
+  prints the "N erroneous move/score" line only when there *are* errors, so
+  the correct check is "grep found nothing" -- but `line=$(... | grep ...)`
+  under `set -e` exits the whole script the instant grep's own exit code is
+  1 (no match), silently, before anything after it runs. Needs
+  `grep ... || true`.
+* **Exact string comparison across architectures compares the wrong
+  things.** `-d 14`'s output differed only in the build timestamp and the
+  timing columns (qemu took 2:08 against the x86 build's 17.6s for the same
+  419240986-node run) -- normalise those out before comparing, not after
+  discovering the diff is full of noise.
+
+Does not deploy anything; `bin/lEdax-aarch64-pgo` is left in `bin/` (git-
+ignored) for the user to inspect or copy to the Rock themselves.
