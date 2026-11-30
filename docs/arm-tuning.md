@@ -2,18 +2,29 @@
 
 ## Read this first: what is and is not measured
 
-**Nothing in this document was timed on ARM hardware.** It was written in an
-x86-64 sandbox that cannot execute aarch64 code. Every claim here is one of:
+**Originally, nothing in this document was timed on ARM hardware** — it was
+written in an x86-64 sandbox that could not execute aarch64 code at all. A
+Rock session (2026-11-30, rock-30, the real RK3399) has since measured the
+highest-priority items for real: ARCH/TUNE/gcc-vs-clang/PGO (section
+"Priority 1-3" below and `docs/optimization-results.md`'s "Rock session
+2026-11-30"). What follows that session's reach (the move-generator and
+`count_last_flip` variant pre-screens, the search-altering hash
+experiments) is still sandbox-only — `llvm-mca`/codegen/x86-proxy evidence,
+same caveats as originally written. Every claim in this document is one of:
 
+- **Rock-measured** — timed on the real hardware. The strongest evidence
+  this document has; flagged explicitly where it applies.
 - **Verified** — produced by a compiler command that was actually run, and
   quoted below so you can re-run it. These are claims about *what the compiler
   emits*, never about speed.
-- **Expected, unmeasured** — a performance prediction derived from verified
-  codegen plus published microarchitecture properties. Could be wrong.
+- **Expected, unmeasured** (now including **`llvm-mca`-modelled**, a step
+  up from a bare codegen inspection but still a static model, not a
+  measurement) — a performance prediction. Could be wrong.
 - **Unknown** — explicitly flagged.
 
 The ranking below exists so you spend your benchmarking time on the things most
-likely to matter. It is not a list of known wins.
+likely to matter. The summary table at the bottom says, per item, which kind
+of evidence it has.
 
 ### The workload this is ranked for
 
@@ -293,30 +304,20 @@ clang: error: unsupported argument 'cortex-a72.cortex-a53' to option '-mtune='
 ```
 
 The `.`-joined form means "ISA and cost model from the big core, scheduling
-biased for the pair" and is gcc-only. **This was not tested** — the sandbox
-has no aarch64 gcc:
+biased for the pair" and is gcc-only.
 
-```
-$ gcc -dumpmachine
-x86_64-linux-gnu
-$ gcc -march=armv8-a -c -x c /dev/null -o /dev/null
-cc1: error: bad value 'armv8-a' for '-march=' switch
-```
-
-and no `aarch64-linux-gnu-gcc` exists, with no package available to install.
-On the Rock itself gcc is native, so you can try it directly:
-
-```sh
-make build CC=gcc ARCH=armv8-a+crc                      # gcc, generic tuning
-make build CC=gcc ARCH=armv8-a+crc TUNE=cortex-a72      # gcc, -mtune=
-```
-
-and then try `-mcpu=cortex-a72.cortex-a53` by hand (the Makefile has no
-`-mcpu` mechanism, deliberately — see above). Worth a shot
-precisely *because* gcc's register allocator may not reproduce clang's A53
-spill — that spill is a clang artifact, not a law of nature. **Unknown** which
-compiler wins here; gcc vs clang is itself a reasonable experiment on this
-workload.
+**Resolved — the sandbox now has a real `aarch64-linux-gnu-gcc` cross
+toolchain** (gcc 15, static linking, real sysroot), closing the gap this
+section used to describe. **Measured on the Rock, 2026-11-30** (rock-30,
+`bench/race.sh -r 3`, A53 lanes vs `g-crc` = gcc 10 generic `armv8-a+crc`):
+`TUNE=cortex-a72.cortex-a53` is **+0.8% / +0.7%** (midgame/endgame,
+*slower*, not faster) — plain `TUNE=cortex-a72` and no `TUNE=` at all both
+beat it too (see the summary table). So gcc's register allocator does
+*not* dodge clang's A53-tuning problem by being a different compiler: on
+this hardware, no `-mtune`/`-mcpu` choice helps on either compiler, and
+generic tuning is the answer. **Not** still open, and not because tuning
+stopped mattering — because gcc with *no* `-mtune` plus PGO is the actual
+win (next section).
 
 ---
 
@@ -332,14 +333,31 @@ functions) and heavily branch-driven, which is the shape PGO helps most, and
 because it is cheap to try. Note `pgo-build` runs its own fixed training
 workload (`-bench`, `-solve`, autoplay, `count`), which is **not** your
 workload — the training set leans more on the endgame solver than your
-profile does. If PGO underdelivers, consider training on your own positions
-instead. **Expected to help, unmeasured.**
+profile does; `bench/pgo-workload.sh` trains on the real workload shape
+instead (see below).
 
-`pgo-build` works with `TUNE=` too:
+**Measured, and this is the single biggest win found anywhere in this
+project.** Rock session 2026-11-30 (rock-30, `bench/race.sh -r 3`, vs
+`g-crc` = gcc 10, generic `armv8-a+crc`, no PGO):
 
-```sh
-make pgo-build ARCH=armv8-a+crc TUNE=cortex-a72
-```
+| build | A53 midgame | A53 endgame |
+|---|---:|---:|
+| gcc 10 + PGO, trained natively | -3.5 / -3.2% | -6.3 / -6.7% |
+| gcc 15 + PGO, trained under qemu | -3.1 / -3.3% | **-7.0 / -6.8%** |
+| clang 16 + PGO | +2.9% (slower) | -3.7% |
+
+**Ship gcc + PGO, generic tuning.** ~-7% on the endgame shape, which is
+>90% of production CPU (see `docs/optimization-results.md`'s headline).
+**clang stays out** — it loses the midgame to plain, unPGO'd gcc, even with
+its own PGO applied. And critically: **the profile does not need Rock
+time at all**. A gcc 15 profile trained entirely under `qemu-aarch64` in
+this sandbox matches native gcc 10 training (-3.1/-3.3% vs -3.5/-3.2%
+midgame, -7.0/-6.8% vs -6.3/-6.7% endgame) — see `bench/pgo-aarch64.sh`,
+which scripts exactly this and verifies the result under qemu before
+handing you a binary (zero erroneous moves/scores, node counts and
+move/score choices identical to an x86 build). `pgo-build` works with
+`TUNE=` too, but per the gcc section above there is no `TUNE=` worth
+using — ship generic.
 
 ---
 
@@ -666,12 +684,26 @@ Checked, so that nothing above is a silently ignored `-D`:
 
 ## Verifying this in the sandbox
 
-The sandbox is x86-64 and cannot **run** aarch64 code. It also has **no
-aarch64 sysroot**: no `/usr/include/aarch64-linux-gnu`, no
-`/usr/aarch64-linux-gnu`, no aarch64 gcc, and no way to install one (the
-Debian/Docker apt repositories return 403 under the network policy). So a
-plain `clang -target aarch64-linux-gnu -c src/all.c` fails on
-`bits/libc-header-start.h`.
+**Superseded, mostly: the sandbox now has a real `aarch64-linux-gnu-gcc`
+cross toolchain (gcc 15, real sysroot, static linking) and `qemu-aarch64`.**
+`docs/optimization-results.md`'s "ARM code-path correctness" section
+differentially tests every `MOVE_GENERATOR`/`COUNT_LAST_FLIP` variant and
+both disabled NEON stability blocks against the x86 reference under qemu —
+real linking and running, not just compiling, and `bench/pgo-aarch64.sh`
+builds, trains (under qemu), and verifies a deployable static PGO binary
+entirely in-sandbox. The three techniques below are kept for the record and
+because technique 2 (freestanding lift) is still the right tool for a
+*specific function* in isolation (used again for `solve_1`/`solve_2` and
+each `MOVE_GENERATOR` variant's `flip()` under `llvm-mca` — see
+`docs/optimization-results.md`) — not because the sandbox is still limited
+the way this section originally described.
+
+The historical limitation, for context: the sandbox is x86-64 and could not
+**run** aarch64 code, and had **no aarch64 sysroot**: no
+`/usr/include/aarch64-linux-gnu`, no `/usr/aarch64-linux-gnu`, no aarch64
+gcc, and no way to install one (the Debian/Docker apt repositories return
+403 under the network policy). So a plain `clang -target aarch64-linux-gnu
+-c src/all.c` failed on `bits/libc-header-start.h`.
 
 Three techniques were used instead, in increasing order of caveat.
 
@@ -762,33 +794,20 @@ rather than "a real aarch64 build succeeds". Note also that `-flto` was
 omitted for codegen inspection: with `-flto` the output is LLVM bitcode, not
 aarch64 machine code, so `-S`/`llvm-objdump` show nothing useful.
 
-### What a real aarch64 environment would add
+### What a real aarch64 environment would add — done
 
-The user has offered to add qemu-user plus an aarch64 sysroot to
-`.box/Dockerfile`. With `qemu-user-static` and `libc6-dev-arm64-cross` (or a
-full arm64 rootfs via `debootstrap`/`mmdebstrap`), these currently-unprovable
-claims become checkable:
-
-- **Linking, not just compiling.** Every matrix row could become a real
-  `make build` rather than `-c`, catching link-time problems that
-  compile-to-object cannot see.
-- **The glibc shim caveat disappears.** The matrix could be re-run against
-  real aarch64 headers, upgrading "the project's code is aarch64-clean" to
-  "the build works".
-- **Correctness of every variant.** Under `qemu-aarch64` the binaries could
-  actually run — so each `MOVE_GENERATOR` and `COUNT_LAST_FLIP` could be
-  checked for *correct results*, not just compilation. That matters: this
-  document reports that variant 11 is syntactically broken, but says nothing
-  about whether 15/16/17 or 12 compute the right answer. `make build` plus
-  `-solve problem/fforum-20-39.obf` under qemu, compared against the x86
-  reference output, would settle it. Likewise the re-enabled NEON stability
-  paths in priority 6 are verified to *compile* and not at all to be
-  *correct*.
-- **The CRC32 path specifically.** `__crc32cd` results could be checked
-  against the software table, confirming `+crc` is not merely faster but
-  produces identical hashes.
-- **`-DMOVE_GENERATOR` equivalence testing.** All variants should produce
-  identical search results; qemu makes that a one-line differential test.
+Everything this section used to list as a wishlist happened:
+`aarch64-linux-gnu-gcc` (real sysroot, static linking) plus `qemu-aarch64`
+landed in the sandbox image, and `docs/optimization-results.md`'s "ARM
+code-path correctness" section worked through the list — real `make build`
+links (not `-c`), every `MOVE_GENERATOR` (1/2/14/15/16/17) and
+`COUNT_LAST_FLIP` (1/2/3/11/12) variant differentially tested under qemu
+against the x86 reference (node counts identical, zero erroneous moves or
+scores), and both disabled NEON stability blocks in `board.c` likewise. The
+one item not separately re-verified here is `__crc32cd` producing identical
+hashes to the software table bit-for-bit — implied by the node-count
+equality above (a hash mismatch would show up as different transposition
+behaviour, hence different node counts) but not isolated as its own check.
 
 What qemu-user would **not** give you is timings. It does not model the A53's
 in-order pipeline, the A72's reorder buffer, cache sizes, or memory latency,
@@ -799,15 +818,23 @@ still has to be answered on the Rock.
 
 ## Summary table
 
-| # | Change | Expected effect | Evidence status |
+Updated with the Rock session (2026-11-30, rock-30, RK3399) and the
+sandbox follow-up work it enabled. "Evidence status" now distinguishes
+**Rock-measured** (real timing on the real hardware) from everything
+still resting on `llvm-mca`/codegen/sandbox-only evidence.
+
+| # | Change | Effect | Evidence status |
 |---|---|---|---|
-| 0 | confirm `crc32` in `/proc/cpuinfo` | prerequisite | n/a — run it |
-| 1 | `make rk3399` (`ARCH=armv8-a+crc`) | **speedup**, likely the largest here | codegen verified: 57 insns -> 5 in `board_get_hash_code`; speed unmeasured |
-| 2 | pin workers with `taskset` | removes measurement noise; maybe a small win | unmeasured |
-| 3 | `TUNE=cortex-a72` vs none vs `cortex-a53` | generic ≈ a72 > a53 | A53 spill verified; speed unmeasured |
-| 4 | `make pgo-build ARCH=armv8-a+crc` | speedup | unmeasured; training set is not your workload |
-| 5 | `DFLAGS=-DMOVE_GENERATOR=...` | small; default is already the author's ARM pick | all 6 verified to compile; A76-measured ranking may not hold on A53 |
-| 6 | `CC=gcc`, incl. `-mcpu=cortex-a72.cortex-a53` | unknown; may dodge clang's A53 spill | clang rejection verified; gcc entirely untested, no aarch64 gcc available |
-| 7 | per-cluster binaries (`make rk3399-all`) | only if #3 winners differ per cluster | mechanism verified; benefit unknown |
-| 8 | `DFLAGS=-DCOUNT_LAST_FLIP=...` | **expect nothing** — under 1% of runtime | 4 of 5 verified to compile; value 11 is broken upstream |
-| 9 | re-enable NEON blocks in `board.c` | **expect nothing** — endgame-only, ~1% total | verified to compile; correctness unverified |
+| 0 | confirm `crc32` in `/proc/cpuinfo` | prerequisite | done — rock-30 has it |
+| 1 | `make rk3399` (`ARCH=armv8-a+crc`) | **~+2% A53** (midgame and endgame) over `ARCH=armv8-a`, less than hoped | **Rock-measured** |
+| 2 | pin workers with `taskset` | done as part of every Rock race since; no isolated number | **Rock-measured** (folded into every race's methodology) |
+| 3 | `TUNE=cortex-a72` vs none vs `cortex-a53` vs gcc's `cortex-a72.cortex-a53` | **none of them help** — generic tuning wins on both clusters | **Rock-measured**: all four `TUNE=`/`-mcpu=` choices tested, all `>= 0%` (slower or flat) vs generic |
+| 4 | gcc + PGO (`bench/pgo-workload.sh` shape), generic tuning | **ship this** — ~-7% A53 endgame, ~-3% midgame | **Rock-measured**, both gcc 10 native-trained and gcc 15 qemu-trained; see `bench/pgo-aarch64.sh` for the no-Rock-time build |
+| 4a | clang + PGO | loses to plain (unPGO'd) gcc on the midgame | **Rock-measured** — ruled out |
+| 5 | `DFLAGS=-DMOVE_GENERATOR=...` | pre-screened: default (`NEON_BITSCAN`) is **not** the A53/A72 `llvm-mca` winner — both scalar paths (`KINDERGARTEN`, `ROXANE`) beat every NEON variant on both clusters in the static model | `llvm-mca` on `flip_D3`/`flip_A1`, both clusters (sandbox); **not yet Rock-measured** — narrowed to 3 for one race: `NEON_BITSCAN` (baseline), `KINDERGARTEN`, `NEON_RBIT` |
+| 6 | `CC=gcc`, incl. `-mcpu=cortex-a72.cortex-a53` | **resolved — gcc is the shipped compiler**, and the big.LITTLE spelling specifically does not help (+0.8%/+0.7%, i.e. slower, vs generic) | **Rock-measured** |
+| 7 | per-cluster binaries (`make rk3399-all`) | **not needed** — #3 found no cluster-specific tuning winner to split on | **Rock-measured** (indirectly, via #3's result) |
+| 8 | `DFLAGS=-DCOUNT_LAST_FLIP=...` | revised: **negligible in the midgame corner** (confirmed, <1% of runtime there) but **a real lever in the clamped corner** — ARM's default (`KINDERGARTEN`) dispatches through a per-square function-pointer table (an indirect `blr`) that `PLAIN` (3) removes entirely; `llvm-mca` on `solve_1`: cortex-a53 372→100 cy/call, cortex-a72 47.8→59.1 cy/call (direction only trusted on the A72, see caveat in `docs/optimization-results.md`) | `llvm-mca`, both clusters (sandbox); x86 race shows no difference (expected — OOO hides it); **not yet Rock-measured** |
+| 9 | re-enable NEON blocks in `board.c` | **verified correct**, still expect nothing (endgame-only, ~1% total) | compiles + runs correctly under qemu (node counts identical, 0 erroneous); speed still unmeasured anywhere |
+| 10 | bucket-aligned hash indexing (search-altering) | **x86: net loss** — +2.8% nodes and worse time on the endgame workload, no change on midgame | **x86-measured**, not ARM; gated `HASH_BUCKET_ALIGNED=1`; not recommended for the Rock list on this evidence |
+| 11 | Zobrist-style hash code (search-altering) | **x86: collision pattern barely changes** (node counts within 0.03% either way); the implementation measured is a from-scratch recompute, not the incremental version that would actually be fast | **x86-measured**, not ARM; gated `HASH_CODE_ZOBRIST=1`; incremental version not built this session |
