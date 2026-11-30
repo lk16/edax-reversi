@@ -471,3 +471,53 @@ Two things worth reading off this:
   (`llvm-mca`) or exact (`callgrind`) attribution to pin down safely — see
   `docs/TODO.md`'s "tried and not yet working" note on extracting `solve_2`
   cleanly for `llvm-mca`.
+
+## Rock session 2026-11-30: codegen and PGO on the RK3399
+
+rock-30, cordoned, flippy workers removed. `bench/race.sh -r 3`, all six cores
+pinned (lanes 0-3 = A53, 4-5 = A72), every lane on the same node count. Two
+workloads, both a few minutes per run instead of the 85 min an A53 needs for
+`bench-high -d 39`:
+
+* **midgame**: `bench-midgame.obf -d 22` (126 M nodes, ~63 s on an A53).
+* **endgame**: `fforum-40-59.obf -d 60` (exact solves at ~22 empties, 346 M
+  nodes, ~86 s on an A53), standing in for the clamped corner. Validated on
+  x86 first: PGO vs plain is -1.4% on it and -1.1 / -1.8% on `bench-high -d 39`
+  (same race, duplicate lanes), i.e. it reproduces the clamped corner's
+  response. It is not in the PGO training set.
+
+Baseline `g-crc` = `box-config`, gcc 10.2 (the Rock's), `ARCH=armv8-a+crc`.
+
+| A53, vs `g-crc` | midgame | endgame |
+|---|---:|---|
+| `ARCH=armv8-a` (no CRC) | +2.2% | +1.6% |
+| `TUNE=cortex-a53` | +0.4% | +0.9% |
+| `TUNE=cortex-a72.cortex-a53` | +0.8% | +0.7% |
+| gcc 15 (cross, static), no PGO | -1.7% | -3.0% |
+| gcc 10 + PGO, trained natively | -3.5 / -3.2% | -6.3 / -6.7% |
+| gcc 15 + PGO, trained under qemu | -3.1 / -3.3% | -7.0 / -6.8% |
+| clang 16 + PGO (`pgo-workload.sh`) | +2.9% | -3.7% |
+
+A72: `TUNE=cortex-a72` +2.0% / +0.6%. gcc PGO is -2.0% and -2.4% on the
+endgame (lanes swapped between the two runs); the midgame is unresolved, because
+the same binary on CPU 4 and CPU 5 differs by up to 1.7% there, and PGO falls
+inside that (+0.9%, -0.4%). The A72s are also ~3% faster when the A53s are
+idle, so only compare A72 lanes from the same race.
+
+Conclusions:
+
+* **Ship gcc + PGO, `armv8-a+crc`, generic tuning.** About -7% on the A53
+  endgame, which is most of production CPU. No `-mtune` helps on either
+  cluster, so per-cluster binaries buy nothing.
+* **qemu-trained gcc 15 PGO equals native gcc 10 PGO.** So the profile can be
+  made in the sandbox (`edax-sandbox:3`) and shipped as a static binary, with no
+  Rock time spent on training. gcc 15 alone is worth ~2-3% over gcc 10, but
+  that gain disappears once PGO is applied.
+* **clang stays out.** Even with PGO it loses the midgame to plain gcc.
+* **CRC32** is worth ~2%, less than `docs/arm-tuning.md` hoped.
+* **Transparent huge pages: not testable.** rock-30's kernel has no
+  `/sys/kernel/mm/transparent_hugepage`.
+
+Gotchas: on the Rock, processes started with `nohup`/`setsid` die when the ssh
+session that started them ends, so keep the ssh session attached for the length
+of a race. `bench/pgo-workload.sh` needed `-lpthread` for glibc 2.31.

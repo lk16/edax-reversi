@@ -28,7 +28,7 @@ CFLAGS="-std=c17 -pedantic -W -Wall -Wextra -D_GNU_SOURCE=1 -O3 -flto -ffast-mat
 rm -f "$BIN"/*.profraw "$SRC"/edax-workload.profdata
 
 echo "== instrumenting"
-(cd "$SRC" && clang $CFLAGS -fprofile-instr-generate all.c -o "$BIN/$EXE" -lm -lrt)
+(cd "$SRC" && clang $CFLAGS -fprofile-instr-generate all.c -o "$BIN/$EXE" -lm -lrt -lpthread)
 
 # Train on BOTH shapes the production grid contains, because they exercise
 # almost disjoint code.
@@ -62,7 +62,7 @@ rm -f "$BIN"/*.profraw
 
 echo "== rebuilding with the profile"
 (cd "$SRC" && clang $CFLAGS -fprofile-instr-use=edax-workload.profdata \
-	all.c -o "$BIN/$EXE" -lm -lrt)
+	all.c -o "$BIN/$EXE" -lm -lrt -lpthread)
 
 if [ -n "$OUT" ]; then cp "$BIN/$EXE" "$BIN/$OUT"; echo "== wrote bin/$OUT"; fi
 echo "== done"
