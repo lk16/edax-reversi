@@ -395,6 +395,67 @@ Since the A53 and A72 answers may differ and the workers are separate
 processes, you can legitimately run different `MOVE_GENERATOR` builds per
 cluster.
 
+### Pre-screened under `llvm-mca` (task 4, sandbox-only -- narrows the field, does not rank)
+
+All six variants' `flip()` lifted into standalone aarch64 TUs the way
+`flip_neon_*.c` already was for correctness (see "Verifying this in the
+sandbox" below) -- `flip_kindergarten.c`, `flip_roxane.c` and
+`flip_neon_bitscan.c` dispatch through a per-square `FLIP[x]` table, so the
+representative function compared is one square's own `flip_XX`
+(`flip_D3`, an interior square with all 8 directions, cross-checked against
+`flip_A1`, a corner); `flip_neon_lzcnt/ppfill/rbit.c` instead export one
+generic `mm_flip(OP, pos)` for every square, which is what was measured for
+those three. `llvm-mca -mtriple=aarch64 -mcpu=cortex-a53`/`-mcpu=cortex-a72`
+on each (`llvm-objdump`'s raw-address branch targets make `all.c`'s real
+object file unusable here, same obstacle `docs/TODO.md` hit for `solve_2` --
+lifting to a clean TU sidesteps it the same way):
+
+| variant | cortex-a53, `flip_D3` | cortex-a72, `flip_D3` | cortex-a53, `flip_A1` | cortex-a72, `flip_A1` |
+|---|---:|---:|---:|---:|
+| KINDERGARTEN (1) | 53.0 cy | 28.6 cy | 40.0 cy | 22.0 cy |
+| ROXANE (2) | 63.0 cy | 34.0 cy | **31.0 cy** | **20.5 cy** |
+| NEON_BITSCAN (14, default) | 154.0 cy | 60.1 cy | 64.0 cy | 32.0 cy |
+| NEON_LZCNT (15) | 112.0 cy | 53.0 cy | - | - |
+| NEON_PPFILL (16) | 112.0 cy | 57.0 cy | - | - |
+| NEON_RBIT (17) | 100.0 cy | 48.0 cy | - | - |
+
+(`mm_flip` takes `pos` as a runtime argument and branches on it internally,
+so it is one function covering every square already -- hence no separate
+A1 column for 15/16/17.)
+
+Three findings, all the same direction on both squares and both clusters:
+
+* **Both scalar paths beat every NEON path, by a wide margin** -- on
+  `flip_D3`, KINDERGARTEN is 65% of NEON_BITSCAN's cycle count on the A53
+  and 48% on the A72. This is the opposite of the author's A76 ranking
+  (NEON_BITSCAN fastest) and confirms this document's own prediction above:
+  "the A53 penalty for NEON-to-general-register moves is severe" -- `llvm-mca`
+  says it is severe enough to erase the NEON advantage entirely on *both*
+  Rock clusters, not just the in-order A53.
+* **The current default, NEON_BITSCAN, is the slowest of the four NEON
+  variants on both clusters** on `flip_D3` (154/60.1 cy vs 100-112/48-57 cy
+  for LZCNT/PPFILL/RBIT), with NEON_RBIT consistently the fastest NEON
+  variant.
+* **KINDERGARTEN vs ROXANE has no consistent winner** -- KINDERGARTEN wins
+  on the interior square, ROXANE on the corner. Expected: the two algorithms
+  shape their per-square code differently depending on how many directions
+  a square has, so this needs real squares in real search trees, which only
+  a Rock race (with real move distributions) can give.
+* First-pass caveat worth restating from "Read this first": this is one
+  function in isolation, not the dispatch overhead, the branch predictor's
+  view of `FLIP[x]`, or interaction with the rest of `search_eval_1`'s
+  per-move work (the task 1 experiment above touches the same call site).
+  It narrows the field; it does not replace a Rock race.
+
+**Narrowed to three for the Rock** (the task 4 brief: "pick at most three
+... the current default as baseline"): `NEON_BITSCAN` (unchanged default,
+baseline), `KINDERGARTEN` (largest predicted upside on both clusters),
+`NEON_RBIT` (best NEON variant, hedges against the scalar-vs-NEON gap not
+fully materialising on real silicon the way it does in the static model).
+`ROXANE` was the next candidate dropped only for the "at most three" cap --
+revisit it if `KINDERGARTEN`'s corner-square weakness shows up in a real
+race.
+
 ---
 
 ## Priority 5 — `count_last_flip` variant
