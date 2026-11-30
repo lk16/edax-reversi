@@ -1451,6 +1451,48 @@ int get_corner_stability(const uint64_t P)
 }
 
 /**
+ * SEARCH-ALTERING (see docs/optimization-results.md and docs/TODO.md):
+ * a Zobrist-style key per (square, colour), XORed in for every occupied
+ * square, instead of two crc32c_u64 calls. Changes which positions collide
+ * in the hash table, so node counts change.
+ *
+ * This computes the hash from scratch every call, same as the CRC version
+ * -- it is NOT the incrementally-maintained hash the TODO item describes
+ * ("would make that nearly free"), which needs threading an XOR-in/XOR-out
+ * update through every move-make/unmake path (search_update_midgame,
+ * search_update_shallow, every endgame solve_1..6 flip application, ...),
+ * well beyond this session's scope. This version only answers the
+ * collision-pattern/node-count question; it says nothing about the speed
+ * a real incremental version would have (64 table lookups + XORs per call
+ * here is certainly not it, and is not raced for speed-per-call because of
+ * that -- see the write-up for what IS measured: total node count and
+ * total race time at fixed search depth, which do not depend on how the
+ * hash is computed, only on what it computes).
+ */
+#ifndef HASH_CODE_ZOBRIST
+	#define HASH_CODE_ZOBRIST 0
+#endif
+
+#if HASH_CODE_ZOBRIST
+static const uint64_t ZOBRIST[64][2] = {
+#include "zobrist.h"
+};
+
+uint64_t board_get_hash_code(const Board *board)
+{
+	uint64_t hash = 0;
+	uint64_t p = board->player, o = board->opponent;
+	int x;
+
+	foreach_bit (x, p) hash ^= ZOBRIST[x][0];
+	foreach_bit (x, o) hash ^= ZOBRIST[x][1];
+
+	return hash;
+}
+
+#else
+
+/**
  * @brief Compute a hash code.
  *
  * @param board the board.
@@ -1461,6 +1503,8 @@ uint64_t board_get_hash_code(const Board *board)
 	const uint64_t crc = crc32c_u64(0, board->player);
 	return (crc << 32) | crc32c_u64(crc, board->opponent);
 }
+
+#endif
 
 /**
  * @brief Get square color.

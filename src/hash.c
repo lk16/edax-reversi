@@ -36,6 +36,23 @@
 /** size in bytes of a bucket, ie of the HASH_N_WAY entries read by a probe */
 #define HASH_BUCKET_SIZE (HASH_N_WAY * (ptrdiff_t) sizeof (Hash))
 
+/**
+ * SEARCH-ALTERING (see docs/optimization-results.md and docs/TODO.md):
+ * aligning the bucket's starting entry index to a HASH_N_WAY boundary makes
+ * a probe span exactly 2 cache lines always (96 bytes at offset 0 or 32 mod
+ * 64, see hash_prefetch()'s own comment for the unaligned 2.375-line
+ * average), at the cost of changing which positions share a bucket -- node
+ * counts change. Off by default: not yet a Rock-confirmed win.
+ */
+#ifndef HASH_BUCKET_ALIGNED
+	#define HASH_BUCKET_ALIGNED 0
+#endif
+#if HASH_BUCKET_ALIGNED
+	#define HASH_BUCKET_INDEX(code, mask) (((code) & (mask)) & ~(uint64_t) (HASH_N_WAY - 1))
+#else
+	#define HASH_BUCKET_INDEX(code, mask) ((code) & (mask))
+#endif
+
 #if !(HASH_COLLISIONS(1)+0)
 	static_assert(sizeof (Hash) == (HASH_PADDED_ENTRY ? 32 : 24), "unexpected Hash entry size");
 #endif
@@ -369,7 +386,7 @@ static void data_new(HashData *data, const HashStore *store)
  * @param hashcode Hash code.
 */
 void hash_prefetch(HashTable *hashtable, const uint64_t hashcode) {
-	const char *hash = (const char*) (hashtable->hash + (hashcode & hashtable->hash_mask));
+	const char *hash = (const char*) (hashtable->hash + HASH_BUCKET_INDEX(hashcode, hashtable->hash_mask));
 	const char *mid = hash + HASH_BUCKET_SIZE / 2;
 	const char *end = hash + HASH_BUCKET_SIZE - 1;
 	#if defined(__GNUC__)
@@ -617,7 +634,7 @@ void hash_feed(HashTable *hash_table, const Board *board, const uint64_t hash_co
 	SpinLock *spin;
 	int i;
 
-	worst = hash = hash_table->hash + (hash_code & hash_table->hash_mask);
+	worst = hash = hash_table->hash + HASH_BUCKET_INDEX(hash_code, hash_table->hash_mask);
 	spin = hash_spin(hash_table, hash_code);
 	if (hash_reset(hash, spin, board, data)) return;
 
@@ -664,7 +681,7 @@ void hash_store(HashTable *hash_table, const Board *board, const uint64_t hash_c
 	Hash *worst, *hash;
 	SpinLock *spin;
 
-	worst = hash = hash_table->hash + (hash_code & hash_table->hash_mask);
+	worst = hash = hash_table->hash + HASH_BUCKET_INDEX(hash_code, hash_table->hash_mask);
 	spin = hash_spin(hash_table, hash_code);
 	if (hash_update(hash, spin, board, store)) return;
 
@@ -698,7 +715,7 @@ void hash_force(HashTable *hash_table, const Board *board, const uint64_t hash_c
 	Hash *worst, *hash;
 	SpinLock *spin;
 
-	worst = hash = hash_table->hash + (hash_code & hash_table->hash_mask);
+	worst = hash = hash_table->hash + HASH_BUCKET_INDEX(hash_code, hash_table->hash_mask);
 	spin = hash_spin(hash_table, hash_code);
 	if (hash_replace(hash, spin, board, store)) return;
 
@@ -733,7 +750,7 @@ bool hash_get(HashTable *hash_table, const Board *board, const uint64_t hash_cod
 	HASH_STATS(++statistics.n_hash_search;)
 	HASH_COLLISIONS(++statistics.n_hash_n;)
 	HASH_STATS(hash_table->n_try++;)
-	hash = hash_table->hash + (hash_code & hash_table->hash_mask);
+	hash = hash_table->hash + HASH_BUCKET_INDEX(hash_code, hash_table->hash_mask);
 	spin = hash_spin(hash_table, hash_code);
 	for (i = 0; i < HASH_N_WAY; ++i) {
 		HASH_COLLISIONS(if (hash->key == hash_code) {)
@@ -783,7 +800,7 @@ void hash_exclude_move(HashTable *hash_table, const Board *board, const uint64_t
 	int i;
 	Hash *hash;
 
-	hash = hash_table->hash + (hash_code & hash_table->hash_mask);
+	hash = hash_table->hash + HASH_BUCKET_INDEX(hash_code, hash_table->hash_mask);
 	for (i = 0; i < HASH_N_WAY; ++i) {
 		if (board_equal(&hash->board, board)) {
 			if (hash->data.move[0] == move) {
@@ -871,7 +888,7 @@ bool hash_get_thread_local(HashTable *hash_table, const Board *board, const uint
 	Hash *hash;
 	bool ok = false;
 
-	hash = hash_table->hash + (hash_code & hash_table->hash_mask);
+	hash = hash_table->hash + HASH_BUCKET_INDEX(hash_code, hash_table->hash_mask);
 
 	HASH_STATS(++statistics.n_hash_search;)
 	HASH_COLLISIONS(++statistics.n_hash_n;)
@@ -920,7 +937,7 @@ bool hash_get_thread_local(HashTable *hash_table, const Board *board, const uint
  */
 void hash_store_thread_local(HashTable *hash_table, const Board *board, const uint64_t hash_code, const HashStore *store)
 {
-	Hash *hash = hash_table->hash + (hash_code & hash_table->hash_mask);
+	Hash *hash = hash_table->hash + HASH_BUCKET_INDEX(hash_code, hash_table->hash_mask);
 	HASH_STATS(hash_table->n_store++;)
 
 	if (board_equal(&hash->board, board)) {

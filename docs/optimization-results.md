@@ -704,6 +704,126 @@ runtime — that dismissal does not hold in the clamped corner, where
 `solve_1`/`solve_2` are the majority of all nodes. Added to the Rock race
 list below.
 
+## Search-altering hash experiments (task 5)
+
+Both items from `docs/TODO.md`'s "Deferred optimisations" list, implemented
+behind build flags (`HASH_BUCKET_ALIGNED`, `HASH_CODE_ZOBRIST`, default 0 =
+unchanged). Both change which positions collide in the hash table, so —
+unlike everything else in this document — node counts are *expected* to
+change. Measured on x86 only, as instructed: total race time to finish the
+same fixed-depth search, not speed per node, plus node counts, plus the
+cheapest credible strength check available in this sandbox.
+
+### Bucket-aligned indexing (`hash_code & hash_mask & ~3ull`)
+
+`hash.c`'s eight call sites that compute a bucket's starting entry
+(`hash_get`, the three `hash_update`/`hash_store` variants, `hash_prefetch`,
+`hash_copy`'s probe, ...) now go through one `HASH_BUCKET_INDEX()` macro, so
+switching the policy can't accidentally desync get/store/prefetch onto
+different bucket boundaries.
+
+| workload | node count: default → aligned | race time (duplicate-baseline noise floor) |
+|---|---|---|
+| midgame `bench-midgame.obf -d 22` | 126050117 → 126245484 (+0.16%) | +0.30% (noise ~1.2%) — **no detectable change** |
+| endgame `fforum-40-59.obf -d 60` | 346205480 → 355975536 (**+2.82%**) | **+1.9 to +2.9% slower**, tracking the node increase |
+| `fforum-1-19.obf` (small, exact) | 2230985 → 2480618 (+11.2%) | — (too short to race meaningfully) |
+
+**Net loss on this host, on the workload that matters most.** The
+remapping increases collisions enough to add nodes outright on the endgame
+workload, and the extra time tracks that increase almost 1:1 — the
+cache-line reduction (confirmed independently: this document's own
+"clamped corner's own profile" section measured the L1-dcache-miss rate at
+4.66%, essentially identical to the midgame corner's, i.e. not the
+bottleneck here either) buys nothing because there is no cache-miss problem
+to fix. `fforum-1-19.obf`'s +11.2% is the largest single swing measured in
+this whole document for *any* change, deliberate warning that a tiny table
+(the `-h 21` default against a run that barely touches the table) can make
+a hash-policy change look arbitrarily large or small depending on how much
+the table actually fills — treat that number as "this metric is unstable at
+this table-fill level", not as a representative result.
+
+Correctness and a strength proxy, both at `-n 1 -l 60` (exact solve, so
+only node count can differ, never the answer) and at a **fixed selective
+depth** (`-d 14 -selectivity 0` on `fforum-1-19.obf`, `-d 20 -selectivity 0`
+on `fforum-20-39.obf` — i.e. actually selective, where a different hash
+*could* change which move gets picked, unlike the exact solves): zero
+erroneous moves/scores either way, and **identical** erroneous-move/score
+counts between default and aligned (1 move / 2 score on the first file, 1 /
+6 on the second, same mean absolute errors) — the 39 positions tested chose
+the same move at the same selective depth regardless of hash policy.
+
+**What this does and does not show.** It shows the top-level move choice is
+unchanged for these 39 specific positions at these specific depths — a real
+signal, but a narrow one: it is 39 positions, one depth each, and it only
+checks the *root* move, not every node along the way. It says nothing about
+positions not in these files, other depths, or whether the two hash
+policies might disagree deeper inside a tree where neither error shows up
+at the root. The honestly cheap version of a strength check, not a
+rigorous one — this sandbox has no network, so no opening books beyond what
+ships in `bin/`, no `cutechess`, and self-play between two binaries would
+answer the same question this does (does a different hash change what gets
+played) with more games but no more statistical power than the OBF files
+already provide, since neither approach plays against external competition
+or an engine of known strength. **Not adopted**: loses outright on the
+workload it needs to help, with no offsetting evidence of a strength gain
+to justify it.
+
+### Zobrist-style hash code
+
+`board_get_hash_code()` gets an alternative body (`HASH_CODE_ZOBRIST=1`):
+XOR a fixed table of 128 random `uint64_t` constants (`src/zobrist.h`, one
+pair per square, generated once with a fixed seed so node counts stay
+reproducible) over every occupied square, instead of two `crc32c_u64`
+calls.
+
+**This is explicitly not the change `docs/TODO.md` describes.** The TODO
+item is about making the hash *nearly free* by maintaining it incrementally
+— XORing in/out only the squares a move actually flips, threaded through
+every move-make/unmake path (`search_update_midgame`, `search_update_shallow`,
+each of `solve_1`..`solve_6`'s own flip application, ...). That is a much
+larger, correctness-sensitive change across most of the search core, well
+outside this session's scope. What is implemented and measured here
+recomputes the full hash from scratch every call — slower per call than
+`crc32c_u64` on every realistic CPU, x86 or ARM, by design (64 table
+lookups and XORs vs. two hardware CRC instructions). It exists only to
+answer the question this task actually asked: **does changing the hash
+*function* (while keeping the same table-indexing scheme) change which
+positions collide, and by how much** — not to claim a performance win.
+
+| workload | node count: default → zobrist | race time |
+|---|---|---|
+| midgame `bench-midgame.obf -d 22` | 126050117 → 126044546 (**-0.004%**) | +5.3 to +5.7% slower |
+| endgame `fforum-40-59.obf -d 60` | 346205480 → 346194006 (**-0.003%**) | +9.9 to +10.1% slower |
+| `fforum-1-19.obf` | 2230985 → 2230224 (-0.03%) | — |
+
+**The collision pattern barely moved.** Node-count deltas two orders of
+magnitude smaller than bucket alignment's, in both directions depending on
+workload (slightly fewer nodes here, vs. always more for bucket alignment).
+`crc32c_u64` was already distributing positions across the table about as
+well as a from-scratch Zobrist XOR does — unsurprising, CRC32C is designed
+to avalanche well, and 64 squares' worth of independent random XORs isn't
+obviously better-distributed than that for this table size. The race times
+are exactly what the "not the real change" caveat above predicts: slower,
+by roughly the ratio of "64 table lookups" to "2 CRC instructions", and
+tell us nothing about what an incrementally-maintained version would cost
+(plausibly cheaper than CRC, per the TODO item's own framing — "nearly
+free" — but that is a claim this session did not build or measure).
+
+Same correctness/strength check as bucket alignment, same two depths: zero
+erroneous moves/scores at `-n 1 -l 60`, and **identical** erroneous-move/
+score counts to the default hash at the fixed selective depths. Same
+caveats about what this does and doesn't show apply.
+
+**Not adopted, and not because it measured badly** — the thing measured
+(a from-scratch recompute) was never going to be fast, and the thing that
+would be fast (an incremental version) was not built this session. What
+*is* now settled: the collision-pattern question the TODO item flagged as
+needing a strength check is answered for the hash-function axis
+specifically (negligible effect, both directions, well under bucket
+alignment's) — so if an incremental Zobrist is attempted later, the node-
+count change it introduces is expected to look like *this* measurement, not
+bucket alignment's.
+
 ## Rock session 2026-11-30: codegen and PGO on the RK3399
 
 rock-30, cordoned, flippy workers removed. `bench/race.sh -r 3`, all six cores
