@@ -59,7 +59,12 @@ bench/race.sh -d 60 -p problem/fforum-40-59.obf  -r 3 -c "4 5" lEdax-evalbase lE
 bench/race.sh -d 60 -p problem/fforum-40-59.obf  -r 3 -c "4 5" lEdax-evalindep lEdax-evalbase
 ```
 
-**2. `COUNT_LAST_FLIP=PLAIN` for the clamped corner** (task 3 —
+**2. ~~`COUNT_LAST_FLIP=PLAIN` for the clamped corner~~ — DONE 2026-11-30:**
+-1.0% A53 / ~-0.8% A72 endgame, now the ARM default. See
+`docs/optimization-results.md` "Rock race: `COUNT_LAST_FLIP=PLAIN`". Note
+for #1 and #3: the baseline is now PLAIN, and building with
+`DFLAGS=... bench/pgo-aarch64.sh NAME` (qemu-trained, in `edax-sandbox:3`)
+needs no Rock build time. Original entry (task 3 —
 `docs/optimization-results.md` "Pinning down the clamped corner's low
 IPC"). The ARM default (`KINDERGARTEN`) dispatches through a per-square
 function-pointer table; `PLAIN` doesn't. `llvm-mca` predicts a large win on

@@ -478,10 +478,14 @@ race.
 
 ## Priority 5 — `count_last_flip` variant
 
+**Settled on the Rock (2026-11-30): PLAIN is now the ARM default**, -1.0% A53 /
+~-0.8% A72 on the endgame shape, nothing on the midgame. See
+`docs/optimization-results.md`, "Rock race: `COUNT_LAST_FLIP=PLAIN`".
+
 ```sh
-make build ARCH=armv8-a+crc DFLAGS=-DCOUNT_LAST_FLIP=1    # KINDERGARTEN (default)
+make build ARCH=armv8-a+crc DFLAGS=-DCOUNT_LAST_FLIP=1    # KINDERGARTEN (old default)
 make build ARCH=armv8-a+crc DFLAGS=-DCOUNT_LAST_FLIP=2    # CARRY_64
-make build ARCH=armv8-a+crc DFLAGS=-DCOUNT_LAST_FLIP=3    # PLAIN
+make build ARCH=armv8-a+crc DFLAGS=-DCOUNT_LAST_FLIP=3    # PLAIN (default)
 make build ARCH=armv8-a+crc DFLAGS=-DCOUNT_LAST_FLIP=12   # NEON_VADDVQ
 ```
 
@@ -654,7 +658,7 @@ sandbox has no aarch64 libc to link against.
 
 | value | name | result | warnings | aarch64 `.o` bytes | how verified |
 |---|---|---|---|---|---|
-| 1 | KINDERGARTEN *(ARM default)* | **OK** | 0 | 1015248 | aarch64 TU (glibc shim) + x86 host build |
+| 1 | KINDERGARTEN *(ARM default until 2026-11-30)* | **OK** | 0 | 1015248 | aarch64 TU (glibc shim) + x86 host build |
 | 2 | CARRY_64 | **OK** | 0 | 1017632 | aarch64 TU (glibc shim) + x86 host build |
 | 3 | PLAIN | **OK** | 0 | 997976 | aarch64 TU (glibc shim) + x86 host build |
 | 11 | NEON | **FAIL** | — | — | aarch64 TU (glibc shim) + freestanding snippet, both fail identically |

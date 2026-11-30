@@ -118,17 +118,16 @@
  * 2.4x smaller.  Note also that last_flip[] and FLIP[] are *not* const, so they
  * live in writable .data and are relocated at load time.
  *
- * This has not been measured on an A53 -- it cannot be from an x86 host -- so
- * the defaults are left alone.  To race it on the target, no source change is
- * needed, only -D:
+ * Raced on the RK3399 (2026-11-30, gcc 15 + qemu-trained PGO, armv8-a+crc,
+ * fforum-40-59 -d 60): PLAIN is -1.0% on the A53 and ~-0.8% on the A72,
+ * node counts identical, no effect on the midgame shape.  Real but far below
+ * the llvm-mca prediction, so the ARM COUNT_LAST_FLIP default is now PLAIN.
+ * MOVE_GENERATOR is still untested on the target; race it with -D, e.g.
  *
- *   make build ARCH=armv8-a+crc TUNE=cortex-a53
- *   make build ARCH=armv8-a+crc TUNE=cortex-a53 DFLAGS=-DCOUNT_LAST_FLIP=3
- *   make build ARCH=armv8-a+crc TUNE=cortex-a53 \
- *        DFLAGS='-DCOUNT_LAST_FLIP=3 -DMOVE_GENERATOR=16'
+ *   DFLAGS=-DMOVE_GENERATOR=17 bench/pgo-aarch64.sh lEdax-mgrbit
  *
- * and race them with bench/race.sh on an exact endgame workload (see the note
- * on DEPTH_MIDGAME_TO_ENDGAME below for why -d 32 is the wrong instrument).
+ * and bench/race.sh on an exact endgame workload (see the note on
+ * DEPTH_MIDGAME_TO_ENDGAME below for why -d 32 is the wrong instrument).
  */
 
 /**move generation. */
@@ -152,7 +151,7 @@
 	#elif defined(__SSE__)
 		#define COUNT_LAST_FLIP COUNT_LAST_FLIP_SSE
 	#elif defined __ARM_NEON
-		#define COUNT_LAST_FLIP COUNT_LAST_FLIP_KINDERGARTEN
+		#define COUNT_LAST_FLIP COUNT_LAST_FLIP_PLAIN	// RK3399: -1.0% A53 / ~-0.8% A72 endgame vs KINDERGARTEN
 	#else
 		#define COUNT_LAST_FLIP COUNT_LAST_FLIP_PLAIN
 	#endif

@@ -701,8 +701,9 @@ every other `COUNT_LAST_FLIP` variant in this document's ARM correctness
 table) that `docs/arm-tuning.md`'s priority 5 dismissed on the strength of
 the *midgame* corner's profile, where `count_last_flip` is under 1% of
 runtime — that dismissal does not hold in the clamped corner, where
-`solve_1`/`solve_2` are the majority of all nodes. Added to the Rock race
-list below.
+`solve_1`/`solve_2` are the majority of all nodes. Raced on the Rock: a
+real ~1% endgame win, far smaller than predicted, now the ARM default — see
+"Rock race: `COUNT_LAST_FLIP=PLAIN`" at the end.
 
 ## Search-altering hash experiments (task 5)
 
@@ -914,3 +915,33 @@ future script in this style:
 
 Does not deploy anything; `bin/lEdax-aarch64-pgo` is left in `bin/` (git-
 ignored) for the user to inspect or copy to the Rock themselves.
+
+## Rock race: `COUNT_LAST_FLIP=PLAIN` (2026-11-30)
+
+Race list item 2 from `docs/TODO.md`. Both binaries came from
+`bench/pgo-aarch64.sh` (gcc 15, qemu-trained PGO, `armv8-a+crc`, static).
+The script now passes `$DFLAGS` through, so the challenger was
+`DFLAGS=-DCOUNT_LAST_FLIP=3 bench/pgo-aarch64.sh lEdax-clfplain`. Both passed
+the script's qemu checks, with node counts identical to the x86 build.
+sha256: base `a5dbb6e9…`, plain `241022b4…`. rock-30 was cordoned with its
+workers deleted, `-r 3`, and node counts were identical in every run.
+
+| race | PLAIN vs baseline | noise floor |
+|---|---:|---|
+| A53 endgame, `fforum-40-59 -d 60` (0-3) | **-1.00% / -0.95%** | duplicate baseline -0.08% |
+| A53 midgame, `bench-midgame -d 22` (0-3) | -1.11% / -0.95% | duplicate baseline -0.96%, so no effect |
+| A72 endgame, base on 4 / PLAIN on 5 | -0.60% | — |
+| A72 endgame, PLAIN on 4 / base on 5 | -1.10% | — |
+
+* **A53 endgame: a real ~1% win.** All 6 PLAIN runs (79.19–79.65 s) beat all 6
+  baseline runs (79.93–80.41 s).
+* **A72 endgame: ~-0.8%.** Both lane orders agree on the sign, but both results
+  are under 2%.
+* **Midgame: nothing**, as expected, since `count_last_flip` is under 1% there.
+* `llvm-mca` predicted a large win; the measured result is a small one.
+  Indirect-call dispatch is not the main reason the clamped corner has low IPC
+  on the A53.
+
+**Adopted:** `src/settings.h` now makes `COUNT_LAST_FLIP_PLAIN` the
+`__ARM_NEON` default. The change keeps node counts identical, gains on the
+endgame shape (>90% of production CPU) and loses nothing anywhere.

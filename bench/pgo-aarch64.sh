@@ -40,7 +40,7 @@ trap 'rm -rf "$PROF"' EXIT
 # needs nothing from the Rock's glibc.
 CFLAGS="-std=c17 -pedantic -W -Wall -Wextra -pipe -D_GNU_SOURCE=1 -Ofast
 	-fwhole-program -flto=auto -fomit-frame-pointer -DNDEBUG
-	-march=$ARCH -static"
+	-march=$ARCH -static ${DFLAGS:-}"
 
 echo "== instrumenting ($CC, $ARCH)"
 (cd "$SRC" && $CC $CFLAGS -fprofile-generate="$PROF" -fprofile-update=single \
