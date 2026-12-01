@@ -45,13 +45,16 @@ typedef struct Task {
  * parallel threads.
  */
 typedef struct Node {
+	// Fields below are touched on every node, including at -n 1 where no
+	// slave task ever attaches (node_init()/node_update()/node_first_move()/
+	// node_next_move()'s common path). Keeping them first packs them into one
+	// or two cache lines instead of the three spanned by the old layout,
+	// where this cluster sat on both sides of the splitting-only payload
+	// below. Pure layout change: every access is by field name (checked),
+	// so this cannot change what gets computed.
 	struct Search *search;                  /**< master search structure */
-	struct Search *slave[SPLIT_MAX_SLAVES]; /**< slave search structure */
 	struct Node *parent;                    /**< master node */
 	struct Move *move;                      /**< move to search */
-	Task help;          /**< helper task */
-	mtx_t mutex;        /**< mutex */
-	cnd_t condition;    /**< condition variable */
 	int bestmove;       /**< bestmove */
 	int bestscore;      /**< bestscore */
 	int alpha;          /**< alpha lower bound */
@@ -64,6 +67,12 @@ typedef struct Node {
 	bool is_helping;    /**< waiting flag */
 	bool is_waiting;	/**< waiting flag */
 	bool is_shared;     /**< node may be shared with a slave task: mutex/condition are live */
+	// Splitting-only payload below: read/written only when is_shared is
+	// true, i.e. never at -n 1 (search->allow_node_splitting false).
+	struct Search *slave[SPLIT_MAX_SLAVES]; /**< slave search structure */
+	Task help;          /**< helper task */
+	mtx_t mutex;        /**< mutex */
+	cnd_t condition;    /**< condition variable */
 } Node;
 
 /* node function declaration */
