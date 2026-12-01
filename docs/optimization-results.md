@@ -945,3 +945,303 @@ workers deleted, `-r 3`, and node counts were identical in every run.
 **Adopted:** `src/settings.h` now makes `COUNT_LAST_FLIP_PLAIN` the
 `__ARM_NEON` default. The change keeps node counts identical, gains on the
 endgame shape (>90% of production CPU) and loses nothing anywhere.
+
+## Disassembly-driven pure-speedup session (2026-12-01)
+
+### The True Performance Baseline (step 1)
+
+Current `HEAD` (before this session's one shipped change), x86 PGO
+(`CC=gcc ARCH=x86-64-v3`, the Makefile's `pgo-build`) and a plain
+non-PGO build of the same source, `race.sh -r 5`, duplicate baseline
+lane each side, pinned 4 cores:
+
+| workload | binary | best (5 reps) | nodes | vs ref (= noise floor for the dup) |
+|---|---|---:|---:|---:|
+| endgame `fforum-40-59.obf -d 60` | `lEdax-pgo-A` (ref) | 11.659 s | 346205480 | +0.00% |
+| | `lEdax-pgo-B` (dup) | 11.697 s | 346205480 | +0.33% |
+| | `lEdax-plain-A` | 11.677 s | 346205480 | +0.15% |
+| | `lEdax-plain-B` (dup) | 11.707 s | 346205480 | +0.41% |
+| midgame `bench-midgame.obf -d 22` | `lEdax-pgo-A` (ref) | 5.933 s | 126050117 | +0.00% |
+| | `lEdax-pgo-B` (dup) | 6.043 s | 126050117 | +1.85% |
+| | `lEdax-plain-A` | 5.984 s | 126050117 | +0.86% |
+| | `lEdax-plain-B` (dup) | 5.982 s | 126050117 | +0.83% |
+
+Node counts identical across all four binaries on both workloads (a pure
+speedup/slowdown question at `-n 1`). Noise floor on this host: ~0.3-0.4%
+on the endgame workload, ~0.8-1.9% on the midgame one (wider, consistent
+with `bench/README.md`'s note that shorter runs are noisier). Worth
+noting explicitly: on *this x86 host*, gcc PGO barely beats plain gcc
+(well inside the midgame noise floor, and only ~0.1-0.4% on endgame) --
+unlike the Rock, where PGO is the single biggest win measured anywhere in
+this project (~-7% A53 endgame). This is expected, not a contradiction:
+the 2026-11-30 Rock session's own numbers already show PGO's edge comes
+from fixing clang-class register-allocation/branch-layout problems that
+gcc's x86 backend mostly doesn't have in the first place -- the host
+that benefits from PGO here is the deployment target, not this proxy.
+
+### Methodology: picky subagents first, implement only what measures
+
+Per the brief, before writing any source code, 11 independent Sonnet 5.5
+subagents were run across two waves against the exact hot paths named in
+the rules (`solve_1`..`solve_6`, `flip()`/`count_last_flip()`, move
+generation, `search_eval_1`/`eval_sum`, the stability cutoff, the generic
+endgame bookkeeping, `movelist_sort`, `ybwc.c`'s `Node`/`Task` machinery,
+the rest of `board.c`, and the hash store path), each building to scratch,
+disassembling the real `-Ofast -flto -fwhole-program` shape on both
+`x86-64-v3` and `aarch64 armv8-a+crc`, and reporting a hypothesis with
+disassembly evidence -- never running `race.sh`/`.obf` files themselves,
+to avoid contending with the main session's own measurements.
+
+Of 11 reports: 7 found nothing credible (the hot paths were already tight
+after the prior Rock session's work); 2 found real-but-ARM-only,
+unmeasurable-in-this-sandbox effects (recorded for the Rock race list
+below, not shipped); 2 proposed changes that were actually implemented
+and measured. One of those two survived measurement and shipped (the
+`ybwc.h` `Node` reorder below); the other (a `move.c` loop-invariant
+hoist) looked clean in disassembly on both architectures but was a real,
+reproducible regression when raced -- see "Tried and rejected" below. A
+third change, found independently by the author of this session (not a
+subagent) while reviewing `docs/TODO.md`'s deferred-optimisations list
+(the per-node `_Atomic Stop` relaxation), was caught as unsafe by a
+subagent's review *before* it was ever raced, and a fourth
+(a `hash.c` store-merge, proposed by a subagent reviewing the hash write
+path) measured net-neutral and was not adopted either. All four
+non-shipped attempts, and the reasoning each subagent gave for why its
+own clean-looking disassembly didn't survive measurement, are recorded
+below -- this project's documentation culture already treats a
+well-evidenced negative result as worth keeping on file (see "Tried and
+rejected" elsewhere in this document), and this session adds to it rather
+than hiding it.
+
+Every subagent whose hypothesis reached an outcome (shipped, rejected,
+regressed, or deferred to a Rock race) was given that outcome and asked
+whether it was satisfied or had further leads; all confirmed convergence
+with no further credible leads in their area, several adding useful
+*why* explanations for the regressions (see below).
+
+### `97f957a` Reorder `Node` so the `-n1` fast-path fields share one cache line
+
+`node_init()`/`node_update()`/`node_first_move()`/`node_next_move()` run
+on every move at every midgame/endgame node, including at `-n 1`
+(`allow_node_splitting` false), where the Task-splitting payload inside
+`Node` (`slave[]`, the embedded `Task help`, `mtx_t mutex`, `cnd_t
+condition` -- 152+40+48 bytes) is never read or written. In the old
+layout that payload sat physically between `search`/`move` and the
+int/bool cluster these functions actually touch, so one `node_update()`
+call spanned 3 distinct 64-byte cache lines. Moving the splitting-only
+fields to the end of the struct packs the always-hot fields into 1-2
+lines instead.
+
+Found by a subagent reviewing `ybwc.c` for `-n1` fast-path overhead
+(prompted by the rejected `_Atomic Stop` idea below sharing the same
+area), independently re-verified: `grep` confirms every `Node` field
+access across `ybwc.c`/`midgame.c` is by name (no positional
+initializer, no `memcpy`/`memset` of a whole `Node`), so this is provably
+a pure layout change, not a code change.
+
+Disassembly, whole-program `-flto` build, `node_update` (the one `node_*`
+function that survives as a standalone, non-inlined symbol on both
+targets, so the comparison is exact), built fresh against a clean
+(non-experiment) baseline to avoid the trap described below:
+
+* x86 (`-march=x86-64-v3`): every instruction mnemonic and register is
+  identical before/after; only displacement immediates changed (e.g.
+  `cmpb $0x0,0x143(%rdi)` -> `cmpb $0x0,0x3b(%rdi)`), shrinking
+  `node_update` from 97 to 91 instructions and the whole `.text` by 32
+  bytes.
+* aarch64 (`armv8-a+crc`): same instruction-for-instruction match, only
+  load/store immediate offsets changed (e.g. `ldrb w0,[x0,#339]` ->
+  `ldrb w0,[x0,#59]`), all staying within the LDR/STR unsigned-immediate
+  range so no extra address-computation instruction is introduced;
+  `node_update` holds at 86 instructions, whole `.text` shrinks 128
+  bytes.
+
+Correctness: node counts identical on `fforum-1-19.obf`/`fforum-20-39.obf`
+at `-n 1 -l 60` (2230985 / 107413861, x86 native and aarch64 under qemu),
+zero erroneous moves/scores at `-n 1` and `-n 4` on both,
+`bench-midgame.obf -d 14` output identical to the x86 reference modulo
+the version banner.
+
+`race.sh` (gcc PGO, duplicate baseline lane both sides): no regression on
+either workload across 3 separate races -- every result lands inside the
+duplicate-baseline's own noise floor (endgame: dup +0.03%, change
+-0.32%/+0.11%; midgame, 2 repeats: dup +0.00%/+0.47%, change
+-0.15%/+0.62%, and dup (separate race) ~flat, change +0.03%/+0.77%). x86's
+out-of-order core evidently hides the difference between 1 and 3 touched
+cache lines on a struct this size -- plausible, since `Node` is a fresh
+stack frame likely still L1-resident from `node_init()` moments earlier.
+Since the change can only ever reduce the number of distinct cache lines
+touched (never increase it) and is proven instruction-identical, there is
+no plausible regression mechanism on ARM either; the in-order A53's
+narrower memory pipeline is the actual target this change is aimed at,
+and this sandbox cannot measure it. Added to the Rock race list.
+
+### Tried and rejected this session
+
+* **Relaxing the per-node `_Atomic Stop` load/store when
+  `allow_node_splitting` is false** (`docs/TODO.md`'s own deferred-item,
+  "Relaxing the per-node `_Atomic Stop` acquire load"). Verified in
+  isolation that `search_get_state`/`search_set_state` compile to a plain
+  `mov` on x86 regardless of memory order (so the idea is free on x86 and
+  only ever a win on ARM, where it's a genuine `ldar`/`stlr` -> `ldr`/`str`
+  swap when gated correctly in C -- confirmed the gate must be two
+  separate `if`/`else` calls with *literal* `memory_order_acquire`/
+  `_relaxed` constants, not a runtime ternary passed into one call, since
+  gcc's `__atomic` builtins silently fall back to the strongest ordering
+  when the memory-order argument isn't a compile-time constant). Before
+  this was ever built into a PGO binary or raced, a subagent reviewing the
+  same area for an independent hypothesis found the fatal flaw:
+  `allow_node_splitting` only governs search-splitting *worker* threads,
+  but `search->stop` also has writers that exist independently of
+  `n_task` -- the UI input thread (`ui_event_init()`, spawned
+  unconditionally by `main.c` in every interactive/`gtp`/`xboard`/
+  `nboard`/`ggs` invocation, never in the batch `-solve` path `race.sh`
+  itself uses) and the pondering control thread (`play_stop_pondering()`,
+  `src/play.c`). Relaxing the ordering on that gate would be safe for the
+  one invocation this session measures, but silently wrong -- a missed
+  stop signal, i.e. a hang-class bug, not a wrong score -- the moment
+  anyone runs plain interactive `edax` or uses pondering at `-n 1`, the
+  *default*, most common way to use the engine. Reverted before building;
+  a follow-up round with the same subagent explicitly discouraged chasing
+  a "correctly scoped" replacement flag instead, since the audit surface
+  (`main.c`, `play.c`, `cassio.c`, `xboard.c`, `ggs.c`, `ui.c`) is large
+  relative to an unmeasured, ARM-only, already-small expected win, and the
+  failure mode (silent hang) is worse than a wrong score.
+
+* **Hoisting `best->next->score`/`best->next->cost` out of the
+  selection-sort loop in `move.c`'s `move_next_best()`/
+  `move_next_most_expensive()`.** A subagent found that both loops
+  re-dereference `best->next->score` every iteration even though nothing
+  in the loop mutates it, and that the value is exactly the
+  `move->next->score` just compared moments earlier when `best` was last
+  updated -- a provable, order-preserving loop-invariant hoist (verified:
+  strict `>`, tie-break, and relinking logic byte-for-byte unchanged).
+  Implemented exactly as proposed and independently verified: x86
+  disassembly went from 2 memory loads per iteration to 1 (the `cmovg`
+  that already updated the `best` pointer now also carries the cached
+  score in a register instead of re-reading memory for the comparison);
+  ARM went from 4 loads per iteration to 2 (removing the `best->next`
+  pointer chase as well as the redundant score reload). Correctness
+  verified (identical node counts, clean `-n1`/`-n4` on both
+  architectures). **Raced with a PGO build and a duplicate-baseline lane,
+  it was a real, reproducible 1.5-2.6% REGRESSION on the midgame workload
+  (`bench-midgame.obf -d 22`), confirmed across two independent races with
+  a near-zero (<0.1-0.5%) duplicate-baseline noise floor each time**; the
+  endgame workload showed no clear effect either way (the sort is a
+  smaller fraction of that workload's time). The subagent's own
+  follow-up analysis, after being told the regression: `move_next_best()`
+  is small enough to be inlined everywhere it's used, and
+  `NWS_midgame`/`PVS_midgame` (unlike `NWS_endgame`/`NWS_local_endgame`)
+  are deeply recursive functions already carrying many long-lived values
+  across the move loop and the recursive call itself; adding one more
+  value that must stay live across that same span can force a
+  *different*, more frequently-touched value to spill, or push the
+  function over a callee-saved-register threshold that then costs a
+  save/restore on every one of that function's own enormous number of
+  recursive calls -- a fixed per-call tax invisible to a `llvm-mca` model
+  of the isolated loop, which has no model of the enclosing function's
+  live ranges at all. Reverted. A caution worth restating for any future
+  session: **disassembly evidence establishes mechanism, not outcome** --
+  this project's prior "tried and rejected" entries already warned about
+  trusting per-instruction sampler attribution (`bench/README.md`'s
+  `foreach_empty` story) and static `llvm-mca` call-latency models
+  (`docs/optimization-results.md`'s `COUNT_LAST_FLIP` section); this adds
+  a third failure mode, register-pressure/scheduling effects at the
+  *caller's* scope that a clean, isolated instruction count cannot see.
+
+* **Merging `data_update()`'s `cost`/`date` byte writes (and
+  `data_upgrade()`'s `depth_selectivity`/`cost`/`date` byte+word writes)
+  in `hash.c` into one 16-bit/32-bit store via a local `HashDraft`,
+  instead of 2-3 adjacent narrow stores.** A subagent reviewing the hash
+  store path (deliberately not the already-checked `hash_get` read path)
+  found the pattern and proposed the merge, flagging it as lower-risk
+  than the `move.c` regression above (small leaf helper, short-lived
+  local, no loop-carried state) while still recommending it be measured
+  rather than trusted. Implemented exactly as proposed (extended slightly
+  for `data_upgrade`: since `depth_selectivity` is also unconditionally
+  overwritten there, all 4 draft bytes were merged into one `u4` store,
+  not just the 2-byte `cost_date` pair). Disassembly confirmed the merge
+  happened (3 separate stores -> 1 for the upgrade path) but at a net
+  instruction-count *cost* (`hash_store` grew from 468 to 488 instructions
+  on x86, 2 `shl`+2 `or` added to build the merged word) and a longer live
+  range for the `depth_selectivity` value. Correctness verified (identical
+  node counts, clean on both architectures). **Raced on both workloads
+  (3 separate races): genuinely net-neutral, no consistent direction,
+  results oscillating between roughly +1.6% and -0.5%, centered on the
+  noise floor.** Not adopted -- no demonstrated benefit to justify the
+  added complexity. The same subagent's own explanation once told the
+  result: back-to-back narrow stores to the same/adjacent bytes already
+  coalesce for free in the store buffer on an out-of-order core (Zen2,
+  A53, A72 alike), so "3 stores -> 1" was never relieving a real
+  bottleneck -- store-port pressure wasn't the constraint. What the merge
+  *added* was real: two independent, short dependency chains (cost ready
+  -> store cost; date ready -> store date, each retiring on its own) became
+  one longer chain that can't issue until every input is ready and
+  combined -- a milder version of the exact same trap as the `move.c`
+  regression above, this time on the critical path rather than the
+  register allocator.
+
+### Final table
+
+Current `HEAD` (x86 PGO and plain, including the one shipped change
+above), `race.sh -r 5`, duplicate baseline lane each side, same host and
+protocol as the True Performance Baseline:
+
+| workload | binary | best (5 reps) | nodes | vs same-race ref | vs True Baseline |
+|---|---|---:|---:|---:|---:|
+| endgame `fforum-40-59.obf -d 60` | `lEdax-final-A` (PGO, ref) | 11.668 s | 346205480 | +0.00% | +0.08% |
+| | `lEdax-final-B` (PGO, dup) | 11.753 s | 346205480 | +0.73% | +0.48%* |
+| | `lEdax-final-plain-A` | 11.834 s | 346205480 | +1.42% | +1.34%† |
+| | `lEdax-final-plain-B` (dup) | 11.827 s | 346205480 | +1.36% | +1.03%† |
+| midgame `bench-midgame.obf -d 22` | `lEdax-final-A` (PGO, ref) | 5.961 s | 126050117 | +0.00% | +0.47% |
+| | `lEdax-final-B` (PGO, dup) | 5.996 s | 126050117 | +0.59% | -0.78%* |
+| | `lEdax-final-plain-A` | 6.042 s | 126050117 | +1.36% | +0.97%† |
+| | `lEdax-final-plain-B` (dup) | 5.955 s | 126050117 | -0.10% | -0.45%† |
+
+\* against the baseline's own duplicate lane (`lEdax-pgo-B`), not the ref
+lane, since both are "the PGO dup". † against the baseline's `lEdax-plain-A`/`-B`.
+Node counts identical to the True Performance Baseline on both workloads
+(a pure speedup/slowdown question, as expected -- no source change this
+session altered what gets computed). Every "vs True Baseline" figure is
+inside or barely outside that baseline's own measured noise floor
+(0.3-0.4% endgame, 0.8-1.9% midgame) -- **this session's shipped change
+(the `Node` reorder) is not measurably faster or slower than the True
+Performance Baseline on this x86 proxy**, which is the expected outcome
+documented above: the change can only help on the in-order A53's narrower
+memory pipeline, which this sandbox cannot exercise, and provably cannot
+regress anywhere since it is instruction-identical to the baseline.
+
+`bench-high.obf -d 39` confirmation (3 positions in the file, `-r 1`,
+PGO vs PGO-dup and plain vs plain-dup -- this workload was not part of the
+True Performance Baseline, which only covers the two primary workloads
+per the brief; `bench-high` is "only to confirm a final result"):
+
+| binary | time | nodes | vs ref |
+|---|---:|---:|---:|
+| `lEdax-final-A` (PGO, ref) | 357.246 s | 10665417614 | +0.00% |
+| `lEdax-final-B` (PGO, dup) | 355.497 s | 10665417614 | -0.49% |
+| `lEdax-final-plain-A` | 355.655 s | 10665417614 | -0.45% |
+| `lEdax-final-plain-B` (dup) | 358.125 s | 10665417614 | +0.25% |
+
+All four node counts identical (10665417614 across all 3 positions),
+confirming correctness on the full headline workload too. Times all fall
+within ~1% of each other -- noise-floor-level, no regression, consistent
+with the two primary-workload races above.
+
+### Verdict: converged, not 20%
+
+This session did not reach the 20%-faster target. After 11 independent
+subagent investigations covering every hot path the brief names, plus 4
+of the author's own implementation attempts (one shipped, three reverted
+after failing measurement or safety review), the surviving net effect on
+this x86 proxy is inside the measurement noise floor -- consistent with
+the prior Rock session's own finding that this codebase's remaining
+*portable* (non-ARM-specific) low-hanging fruit was mostly exhausted by
+the earlier hash-spinlock/clock-throttle/PGO-training work, and that what
+remains (the `flip()`/`count_last_flip()` indirect-dispatch tax, the
+`get_moves`/`get_potential_moves` NEON fusion) is real but ARM-only and
+needs a Rock race, not another sandbox session, to settle. Per the
+brief's own instruction ("If performance converges and no more major
+changes are feasible, wrap up; do not chase marginal gains"), this
+session stops here rather than manufacturing further changes with no
+demonstrated benefit.

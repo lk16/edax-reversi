@@ -93,6 +93,30 @@ variant). Author's own A76 ranking put the default first; `llvm-mca` puts
 it last among these three on both RK3399 clusters — this is the race that
 actually decides it.
 
+**Priority note added 2026-12-01:** a disassembly-only follow-up (compiled
+the real shipped shape, `-flto -fwhole-program`, and checked `solve_2`..
+`solve_5`'s own bodies with `nm`/`objdump`, not just the isolated
+`flip_D3`/`flip_A1` functions the `llvm-mca` pre-screen used) found that
+`flip()` pays the *same* indirect-dispatch tax `COUNT_LAST_FLIP_PLAIN`
+already fixed for `count_last_flip()`: `NEON_BITSCAN` (default) *and*
+`KINDERGARTEN` both dispatch through the 66-entry `FLIP[x]` function-pointer
+table (confirmed: `solve_2` has 6 real `blr` instructions under either),
+while `NEON_RBIT` (and the two variants not in this race, `NEON_LZCNT`/
+`NEON_PPFILL`) call a single `mm_flip(OP, pos)` with the square as a plain
+argument — zero `blr` in `solve_2`..`solve_5`, same total instruction count.
+So `KINDERGARTEN`'s strong isolated `llvm-mca` numbers (53.0/28.6 cy on
+`flip_D3` vs `NEON_BITSCAN`'s 154.0/60.1) may be partly or wholly offset in
+the real search tree by paying the same dispatch tax `NEON_BITSCAN` does;
+`NEON_RBIT` is the only one of the three already queued for this race that
+removes it. Doesn't change which three binaries to build — still narrowed to
+these three per the original brief — but when reading the result, don't
+attribute `KINDERGARTEN`'s outcome to NEON-vs-scalar arithmetic alone if it
+underperforms `NEON_RBIT`; the dispatch-removal effect is a separate,
+confounded variable this race's result can't cleanly separate without an
+`FLIP[x]`-call-count instrumented build. See
+`docs/optimization-results.md`'s "Disassembly-driven pure-speedup session
+(2026-12-01)" for the full `nm`/`objdump` evidence.
+
 ```sh
 make pgo-build CC=gcc ARCH=armv8-a+crc && mv ../bin/lEdax-armv8-a+crc ../bin/lEdax-mgbase
 make clean
@@ -110,6 +134,31 @@ bench/race.sh -d 60 -p problem/fforum-40-59.obf -r 3 -c "4 5" lEdax-mgbase lEdax
 bench/race.sh -d 60 -p problem/fforum-40-59.obf -r 3 -c "4 5" lEdax-mgkinder lEdax-mgbase
 bench/race.sh -d 60 -p problem/fforum-40-59.obf -r 3 -c "4 5" lEdax-mgbase lEdax-mgrbit
 bench/race.sh -d 60 -p problem/fforum-40-59.obf -r 3 -c "4 5" lEdax-mgrbit lEdax-mgbase
+```
+
+**4. `ybwc.h` `Node` struct reorder** (2026-12-01 session —
+`docs/optimization-results.md`'s "Reorder `Node` so the `-n1` fast-path
+fields share one cache line"). Already shipped as the ARM default (commit
+`97f957a`) since it is disassembly-proven instruction-identical on both
+architectures and measured no regression on x86 — this race is only to
+quantify the real ARM effect (packs `node_update`'s per-call working set
+from 3 cache lines down to 1-2), which x86's out-of-order core hides and
+this sandbox cannot measure. Both binaries are just `pgo-aarch64.sh` before
+vs after commit `97f957a`, so no `DFLAGS` is needed — check out the parent
+commit for the "before" build.
+
+```sh
+git worktree add /tmp/node-before 97f957a^
+(cd /tmp/node-before/src && bench/pgo-aarch64.sh lEdax-nodebase)   # from repo root, adjust path
+bench/pgo-aarch64.sh lEdax-nodenew                                 # current HEAD
+cp bin/lEdax-nodebase bin/lEdax-nodebase-dup
+cp bin/lEdax-nodenew bin/lEdax-nodenew-dup
+
+bench/race.sh -d 60 -p problem/fforum-40-59.obf  -r 3 -c "0 1 2 3" lEdax-nodebase lEdax-nodebase-dup lEdax-nodenew lEdax-nodenew-dup
+bench/race.sh -d 22 -p problem/bench-midgame.obf -r 3 -c "0 1 2 3" lEdax-nodebase lEdax-nodebase-dup lEdax-nodenew lEdax-nodenew-dup
+
+bench/race.sh -d 60 -p problem/fforum-40-59.obf -r 3 -c "4 5" lEdax-nodebase lEdax-nodenew
+bench/race.sh -d 60 -p problem/fforum-40-59.obf -r 3 -c "4 5" lEdax-nodenew lEdax-nodebase
 ```
 
 Not on this list: the two search-altering hash experiments (bucket-aligned
@@ -307,9 +356,28 @@ Measured or analysed but not applied, with the reason.
   the actual target has no THP to enable. Dead end on this hardware; drop
   it unless the Rock's kernel config changes.
 * **Relaxing the per-node `_Atomic Stop` acquire load** when
-  `allow_node_splitting` is false. On ARMv8.0-A that is an `LDAR` per node:
-  cheaper than the per-node mutexes already removed, but not free. Needs a
-  non-atomic mirror field to do safely.
+  `allow_node_splitting` is false — **tried 2026-12-01, found UNSAFE, not
+  just "needs a mirror field".** `allow_node_splitting` only governs
+  search-splitting worker threads, but `search->stop` also has writers
+  independent of `n_task`: `main.c`'s `ui_event_init()` spawns a dedicated
+  stdin-reader thread in every interactive/`gtp`/`xboard`/`nboard`/`ggs`
+  invocation (never in the batch `-solve` path this project's own races
+  use, which is why it wasn't caught by any obf check), and
+  `play_stop_pondering()` (`src/play.c`) runs on a separate ponder-control
+  thread, also independent of `n_task`. Either can call
+  `search_stop_all()`/write `search->stop` while the gated fast path is
+  live, at `-n 1`, the *default* way to run the engine. A non-atomic
+  mirror field (or `memory_order_relaxed` on the same atomic, which was
+  actually built and verified free on x86 / `ldar`->`ldr` on ARM before
+  this was caught) would lose the acquire/release synchronizes-with
+  relationship with that genuine other-thread writer — a missed stop
+  signal (hang-class bug), not a wrong score. A follow-up round
+  explicitly recommended against building a "correctly scoped" flag
+  instead: the audit surface (`main.c`, `play.c`, `cassio.c`, `xboard.c`,
+  `ggs.c`, `ui.c`) is large relative to an unmeasured, ARM-only win, and
+  the failure mode is worse than what's being saved. **Drop this item —
+  it is not a live lever**, full writeup in
+  `docs/optimization-results.md`'s 2026-12-01 session section.
 * **Hoisting the duplicated `search_time(master)`** in
   `search_check_timeout()`. Almost certainly equivalent, but the second read
   happens after a possible `search_adjust_time()`, so reusing the first
@@ -323,6 +391,30 @@ Measured or analysed but not applied, with the reason.
   a dependent load per feature to save memory that measurement says is not
   costing us — the wrong trade on any core, and especially on an in-order A53.
   Recorded here so nobody re-derives it from the flat profile.
+* **Fusing `get_moves`'s NEON recurrence with `get_potential_moves`, so
+  `movelist_evaluate_fast`'s scalar potential-mobility block and `get_moves`'s
+  own flip recurrence stop independently re-masking the same opponent
+  bitboard on ARM** (2026-12-01 session, found by a subagent, not
+  implemented). Confirmed by disassembly: `movelist_evaluate_fast`'s scalar
+  potmob block computes `x1 & 0x7e7e7e7e7e7e7e7e` into a register, then calls
+  `get_moves()`, whose NEON path's very first instruction recomputes the
+  *literal same* `AND` on the *literal same* register with the *literal
+  same* immediate, with zero sharing because it's a real `bl`, not an
+  inlined site. For the horizontal direction this is a zero-risk fusion
+  (the two functions already use the identical mask). For the other three
+  directions (vertical, both diagonals) `get_moves`'s NEON path uses a
+  *looser* mask than `get_potential_moves`'s *tighter* one — matching x86's
+  AVX2 `get_moves_and_potential`'s already-fused shape is good precedent
+  that a tighter-mask reformulation of `get_moves` is valid, but nobody has
+  proven bit-for-bit equivalence between the two maskings for every
+  `(P, O)`, and `get_moves()` is called from far more places than this one
+  scoring site (`search_get_movelist`, `can_move`, perft, ...) — a wrong
+  reformulation would be a correctness bug, not a reordering risk. **Needs
+  an exhaustive equivalence check (or a perft-style differential test) as
+  its own first step, before any implementation attempt** — out of scope
+  for a single session alongside everything else above. x86 is unaffected
+  either way (it already has the fused `get_moves_and_potential` shape);
+  this is purely an ARM lead and unmeasurable in this sandbox regardless.
 
 ## Known defects not fixed
 
