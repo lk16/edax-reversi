@@ -1245,3 +1245,68 @@ brief's own instruction ("If performance converges and no more major
 changes are feasible, wrap up; do not chase marginal gains"), this
 session stops here rather than manufacturing further changes with no
 demonstrated benefit.
+
+## Search-altering session (2026-12-02): node counts may move
+
+New constraint set, different from every prior session: **node counts are
+allowed to change**. Speed is the only figure of merit; correctness must be
+preserved. That reopens the entire search-policy space (move ordering,
+transposition-table policy, cutoff placement, threshold constants, probcut)
+which every previous session had to leave alone, and it changes what counts as
+proof.
+
+### What the gate is now, and a correction worth recording
+
+The old proof — "node counts identical at `-n 1`, therefore pure speedup" — is
+gone, so correctness has to be checked directly. `bench/gate.sh` encodes it,
+and writing it surfaced a fact every earlier session's documentation had
+glossed over:
+
+**`-selectivity 0` is the *most* selective level (73% confidence), not "no
+selectivity".** Both race workloads (`fforum-40-59.obf -d 60 -selectivity 0`
+and `bench-midgame.obf -d 22 -selectivity 0`) are therefore **selective**
+searches, not exact solves: at `HEAD` the endgame workload reports
+**7 erroneous results** out of 20 positions (5 wrong scores, 2 wrong best
+moves) and always has. The exact solves in this project's correctness gate are
+the ones run *without* `-d`/`-selectivity` (`-solve FILE -n 1 -l 60`, i.e.
+depth 60 at 100%), which is why those have always come back clean.
+
+So the gate has two independent halves:
+
+1. **Exact searches must stay exact** (hard pass/fail): zero `Erroneous
+   move`/`Erroneous score` on `fforum-1-19.obf` and `fforum-20-39.obf` at
+   `-n 1` *and* `-n 4`, `-l 60`.
+2. **Selective searches must not get weaker**: the erroneous count on
+   `fforum-40-59.obf -d 60 -selectivity 0` must not rise above 7. Buying time
+   by pruning harder is a strength trade, not a speedup. `bench-midgame.obf`
+   carries no known solutions, so for that workload `bench/scores.sh` dumps the
+   per-position score/PV with the timing and node columns stripped, for a
+   direct diff against the baseline binary.
+
+`bench/scores.sh` exists because "diff the node counts" is no longer available
+as a quick check that a change did what was intended: the useful question is
+now *which positions changed and how*.
+
+### The True Performance Baseline (step 1)
+
+`HEAD` = `926b85b`, x86 PGO (`PATH=.:$PATH make pgo-build CC=gcc
+ARCH=x86-64-v3`), four copies of the same binary raced against each other so
+all four lanes are the noise floor, `race.sh -r 5`, pinned to cores 0-3:
+
+| workload | lane | best (5 reps) | nodes | vs ref |
+|---|---|---:|---:|---:|
+| endgame `fforum-40-59.obf -d 60` | `base-A` (ref) | 11.821 s | 346205480 | +0.00% |
+| | `base-B` | 11.856 s | 346205480 | +0.30% |
+| | `base-C` | 11.760 s | 346205480 | -0.52% |
+| | `base-D` | 11.780 s | 346205480 | -0.35% |
+| midgame `bench-midgame.obf -d 22` | `base-A` (ref) | 6.053 s | 126050117 | +0.00% |
+| | `base-B` | 6.038 s | 126050117 | -0.25% |
+| | `base-C` | 6.018 s | 126050117 | -0.58% |
+| | `base-D` | 6.033 s | 126050117 | -0.33% |
+
+Noise floor: **0.82% peak-to-peak on the endgame workload** (11.760-11.856 s),
+**0.58% on the midgame one** (6.018-6.053 s) — tighter than the previous
+session's figures on the midgame side. Reference rows for everything below:
+endgame **11.821 s**, midgame **6.053 s**, both at 346205480 / 126050117 nodes.
+Gate at baseline: all four exact checks clean, 7 erroneous on the selective
+endgame workload.
