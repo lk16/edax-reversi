@@ -1459,3 +1459,192 @@ thread-local table per worker is 790 KB of working set in 512 KB of L2 before
 the main table is even considered. 11 M extra DRAM accesses at RK3399 latencies
 is of the same order as the ~1.3 G instructions saved. That is a question only
 the Rock can answer; both are on the race list in `docs/TODO.md`.
+
+## Wave 2 (2026-12-02): five more areas, one large win, six quantified rejections
+
+Note on absolute numbers below: subagents built with the plain
+`-Ofast -flto -fwhole-program` shape, not `make pgo-build`, so their absolute
+instruction counts read ~4-6% above this document's PGO reference (e.g. 59.5 G
+vs 57.1 G Ir on the endgame workload) while node counts match exactly. Their
+*deltas* are self-consistent (same box, same compiler, baseline vs variant
+built identically) and are what is quoted.
+
+### Shipped: IID at null-window nodes (`USE_IID_NWS`)
+
+Found by the lead session, prompted by a wave-1 agent's observation that IID
+only ever fires at PV nodes. See commit `6e462e2`: endgame nodes -11.42% /
+Ir -6.50%, midgame nodes -4.74% / Ir -4.69%, midgame D1 -5.05% and LL data
+-4.79%, strength identical (same 7 positions wrong, same scores, two PV tails
+differ). **Gaps: no endgame cachegrind run and no timing race completed** — the
+box was saturated by the subagents' own valgrind jobs and the session ended.
+
+### MEASURE, not yet shipped: the move-ordering effort knobs
+
+The strongest unshipped lead, found by the agent costing out move ordering. Two
+one-line changes, measured together and separately:
+
+```c
+// src/options.c         {0,-2,-3}  ->  {0,-1,-2}   // inc_sort_depth
+// src/move.c            sort_depth > 6 ? 6         ->  > 1 ? 1
+```
+
+`movelist_evaluate`'s `sort_depth >= 3` case runs `PVS_shallow` — a real 3-6
+ply alpha-beta sub-search — purely to score one move for ordering. Clamping it
+away is a *node-count* win, not just a cost win:
+
+| variant | endgame nodes | endgame Ir | midgame nodes |
+|---|---:|---:|---:|
+| `inc_sort_depth={0,-1,-2}` | -5.89% | **-5.76%** | +0.30% |
+| clamp 6 -> 2 | -3.81% | -4.27% | -0.21% |
+| clamp 6 -> 1 | -6.87% | **-7.12%** | +0.42% |
+| clamp 6 -> 0 | -4.34% | not measured | +0.80% |
+| **both (`{0,-1,-2}` + clamp 1)** | **-7.58%** | **-7.75%** | +0.41% |
+
+`bench/gate.sh` passes on the combined build (exact gates zero erroneous at
+`-n 1` and `-n 4`; `fforum-1-19` at `-n 1` is bit-identical at 2243787 nodes;
+selective workload 307975278 nodes, still exactly 7 erroneous). Node and
+instruction deltas tracked each other within 0.2-0.4 points across all five
+measured variants, so this is not the "cheap nodes removed" trap.
+
+**Not shipped because it was measured by a subagent and the lead session ran out
+of budget to reproduce it independently, and because no cachegrind data exists
+for any of these variants** (only the baseline run completed). It is first on
+the next session's list: re-measure, get cachegrind, then race. Also unmeasured:
+whether it composes with `USE_IID_NWS`, which reshapes the same part of the
+tree.
+
+### MEASURE with a gap: ETC before probcut in `NWS_midgame`
+
+`NWS_midgame` orders its cutoff attempts SC -> movelist -> TC -> probcut -> sort
+-> ETC. ETC is bound-correct (it respects the stored selectivity, same safety
+class as TC); probcut is a heuristic whose cheap pre-check can balloon into a
+recursive sub-search. Putting ETC first: endgame nodes **-3.02%**, midgame nodes
++5.04%, midgame Ir **+2.15%**, `bench/gate.sh` passes, and `bench/scores.sh`
+shows **zero** difference in any position's score or PV. The endgame Ir run — the
+number that decides the 90/10-weighted sign — never completed. Worth finishing.
+
+### Instrumentation worth keeping
+
+* **Stability-cutoff attempt/hit rates per `n_empties`** (added shadow counters
+  at all 7 call sites). Traffic is concentrated entirely at `n_empties` 4-11 and
+  the hit rate there is non-monotonic (endgame: ne7 10.96%, ne8 1.44%, ne9
+  3.27%), so `threshold[8]` looks locally mis-set. Indices 0-3 get **zero**
+  tries in both workloads: `solve_0..solve_3` have no stability check at all,
+  and the only path that would consult them (`NWS_shallow_endgame`'s direct
+  entry) runs 11,928 times out of 108 M nodes.
+* **One stability attempt costs ~125 x86 instructions** (251,797,094 Ir over
+  2,011,042 calls); `get_stable_discs` is *not* inlined at any of its 13 call
+  sites. `llvm-mca`: 57.5 cy znver2, **84.0 cy cortex-a53**, 51.5 cy
+  cortex-a72. Compare `solve_4` at ~187 instructions per call.
+* **Probcut is the dominant pruning mechanism at `NWS_midgame`**: its high probe
+  alone cuts 48.6% of endgame and 67% of midgame `NWS_midgame` nodes (TC
+  cutoff rate 74.7%/62.9%, SC 10.6%/4.3%).
+* **LL-miss attribution, finally done** (and the naive view is wrong): per-file
+  `cg_annotate` credits `hash.c` only ~3.8% of LL misses, an artifact of LTO
+  inlining `hash_get` into every caller and `board_equal` into `hash_get`. The
+  correct cross-file per-function aggregate gives, of 24.6 M LL read misses:
+  `search_eval_1` 41.9%, **`hash_get` 35.1%**, `eval_accumulate` 10.9%,
+  `hash_store` 2.6%. And `hash_get`'s D1-miss-to-LL-miss conversion rate is
+  **76.7%** against `search_eval_1`'s 5.9% — once a probe misses L1 it almost
+  always misses the 512 KB last level too, since the table is 100x its size.
+  So the hash probe is the #2 source of memory stalls, not a minor one.
+* **Call-frequency reality check for move ordering**: `movelist_evaluate`'s
+  slow path runs at only 1.0%/1.4% of nodes; `movelist_evaluate_fast` plus its
+  `get_moves_and_potential` callee is **13.3% of endgame instructions**, which
+  is where the ordering cost actually is.
+
+### Rejected in wave 2, with the numbers that killed each
+
+* **Retuning `NWS_STABILITY_THRESHOLD`** (whose own comment says "TODO: better
+  values may exist"). Shifting the whole ramp -2 (fire more often): endgame
+  nodes -0.419% but **Ir +0.581%**, midgame nodes bit-identical and **Ir
+  +0.109%** — i.e. on the midgame workload every extra attempt was a miss, pure
+  overhead. Shifting +2 (fire less): worse on both metrics. Enabling indices 0-3:
+  < 0.002% effect, dead path. Same shape as wave 1's ETC result — the pruned
+  nodes are `solve_4/5/6` bodies at ~187-250 instructions, cheaper than the
+  ~125-instruction stability call needed to find each extra cutoff. The table is
+  tighter than its comment suggests. A *non-uniform* single-index retune
+  (`threshold[8]`) is untested and remains the only live thread here.
+* **`HASH_SHORT_KEY`: replacing the 16-byte `Board` in a hash entry with the
+  64-bit hash code**, shrinking `Hash` 24 -> 16 B so a 4-way bucket is 64 B and a
+  probe spans 1.75 lines instead of 2.375, and cutting table memory ~50 -> 33 MB.
+  Fully implemented; node counts bit-identical (it does not change bucket
+  membership, unlike the already-rejected `HASH_BUCKET_ALIGNED`); gate passes.
+  **Measured wrong on both instruments**: Ir **+0.871%** (the `hash_code`
+  parameter threaded through `hash_update`/`hash_replace`/`hash_reset`/...), and
+  cachegrind went the wrong way overall — reads improved as predicted (D1 rd
+  -2.8%, LL rd -12.4%) but writes exploded (D1 wr **+50.6%**, LL wr **+93.1%**),
+  netting D1 +3.08% and **LL data misses +34.7%**. No confirmed mechanism for the
+  write-side blow-up (suspected set-conflict/aliasing from the 16-byte stride
+  against the simulated 512-set 16-way LL); node counts are identical so the
+  store sequence is unchanged. Worth recording in full because the *correctness*
+  analysis is sound and reusable: once `HASH_BUCKET_INDEX` has matched the low 21
+  bits, a 64-bit key only discriminates on the remaining ~43 bits, giving a
+  per-same-bucket-pair false-match probability of ~2^-43, i.e. ~1 wrong score
+  per ~46 CPU-days of continuous solving per core — negligible for one engine,
+  not for a fleet. Measured 0 collisions in 23.4 M probes under the *current*
+  full-board scheme.
+* **Hash replacement ranking by depth instead of cost.** `HashDraft`'s field
+  order makes `draft.u4`'s byte significance `date > cost > selectivity > depth`
+  on little-endian, so the entry chosen for eviction is decided by **cost**, not
+  depth, contradicting the file's own "tries to keep the deepest records"
+  comment — and the tie matters: 80.05% of new-slot stores to the main table
+  replace a *same-date* entry (8,769,714 of 10,954,566). Reordering the key to
+  `(date, depth, cost, selectivity)`: node counts unchanged (+0.000016%), **Ir
+  +0.160%**. Cost and depth are evidently correlated enough in the real node
+  population that the tiebreak almost never changes the victim. Rejected, but
+  the field-significance finding is worth keeping.
+* **Hoisting the duplicated `eval_sigma(n_empties, depth, probcut_depth)` call**
+  in `search_probcut` (`midgame.c:243,247` — two identical calls with an
+  intervening `search_eval_0()`; gcc does *not* CSE it, confirmed on both ISAs).
+  Node-count-preserving, gate clean, and **Ir +0.514% endgame / +0.226%
+  midgame**: keeping the extra double live across the intervening call costs
+  more in register pressure than the ~6-7 saved FMA instructions. The same trap
+  as last session's `move_next_best` hoist.
+* **`ETC_MIN_DEPTH` retune.** 3 -> +0.66% endgame / +3.00% midgame nodes;
+  4 -> +0.16%/+2.43%; 7 -> -0.02%/+0.73%; 9 -> -0.27%/+0.59% nodes with midgame
+  **Ir +1.388%**. Lowering loses on both axes; raising trades a tiny endgame node
+  win for a confirmed midgame instruction loss. Endgame Ir unmeasured.
+* **Replacing the `SquareList` empty-square linked list** with on-demand
+  bitboard extraction at the `n_empties <= 6` boundary, where the list is
+  provably dead (its only readers above `empty_remove`/`empty_restore` are
+  `search_solve_4/5/6`). Implemented, gate-clean, and a **regression**: endgame
+  nodes +3.52%, exact `fforum-20-39` nodes +2.46%, **Ir +2.44%**. The reason is
+  worth remembering: `search_setup()` populates the list in `presorted_x[]`
+  order — a hand-tuned square-type priority (corners, then E, D, A, B, G, F, C,
+  X-squares, centre) — so **the list's order is itself a move-ordering
+  heuristic**, not just a traversal mechanism, and losing it costs more than the
+  0.625% of instructions the maintenance costs (`empty_remove` 56.2 M Ir +
+  `empty_restore` 58.4 M Ir of 18.3 G). This is a different failure mode from
+  the settled `foreach_empty` scan rejection, which kept the order.
+* **Dropping `W_CORNER_STABILITY` from `movelist_evaluate_fast`** — wave 1
+  guessed the term never flips an ordering decision; wave 2 disproved it:
+  removing it costs +3.35% endgame nodes, +6.44% on `fforum-20-39`. Keep it.
+* **Approximating real mobility in the fast ordering path** (dropping the
+  `W_MOBILITY` term, i.e. the flip-fill inside `get_moves_and_potential`, which
+  is 13.3% of endgame instructions): endgame nodes **+75.8%**, `fforum-20-39`
+  **+139%**. Emphatically keep it.
+* **The `sort_depth == 0` full-evaluator call for ordering only** (wave 1's
+  lead): quantified at **0.038% of endgame and 0.072% of midgame instructions** —
+  the slow path runs at 1% of nodes, so there is nothing there. Rejected on
+  frequency, not mechanism.
+
+### Dead code and stale comments found along the way
+
+* `search_SC_NWS_4` (`search.c`) is defined and never called (`solve_4` has its
+  own inline copy of the same check).
+* `hash_copy`/`search_share` are only reachable from `ggs.c`; never from
+  `-solve`.
+* `settings.h`'s `KOGGE_STONE`/`PARALLEL_PREFIX` comments claim bit 2 selects a
+  stability algorithm; `& 2` is never tested anywhere in `src/`. The stability
+  code is unconditional scalar on both ISAs.
+* `search_probcut`'s `depth >= options.probcut_d` compares an int depth (always
+  >= 4 at its only call site) against a double bounded to [0.05, 0.45]: always
+  true, vestigial. ~0.005% of instructions, not worth touching.
+* `USE_SOLID` is dead as wired, not merely off: `SOLID_DEPTH` (9) <
+  `DEPTH_TO_LOCAL_ENDGAME` (10), and `NWS_endgame` — the only call site
+  implementing the disc transfer — only runs above 10 empties.
+* The ETC stability pre-check indexes `NWS_STABILITY_THRESHOLD` by the
+  *parent's* `n_empties` rather than the child's whose stability is being
+  bounded. Sound either way (the bound is correct regardless), just
+  conservative; the try volume is a few thousand, so a fix is worth nothing.
