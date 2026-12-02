@@ -1513,15 +1513,42 @@ the next session's list: re-measure, get cachegrind, then race. Also unmeasured:
 whether it composes with `USE_IID_NWS`, which reshapes the same part of the
 tree.
 
-### MEASURE with a gap: ETC before probcut in `NWS_midgame`
+### MEASURE, but with the same ARM risk as the hash-boundary knobs: ETC before probcut
 
 `NWS_midgame` orders its cutoff attempts SC -> movelist -> TC -> probcut -> sort
--> ETC. ETC is bound-correct (it respects the stored selectivity, same safety
-class as TC); probcut is a heuristic whose cheap pre-check can balloon into a
-recursive sub-search. Putting ETC first: endgame nodes **-3.02%**, midgame nodes
-+5.04%, midgame Ir **+2.15%**, `bench/gate.sh` passes, and `bench/scores.sh`
-shows **zero** difference in any position's score or PV. The endgame Ir run — the
-number that decides the 90/10-weighted sign — never completed. Worth finishing.
+-> ETC. ETC is bound-correct (it only trusts a child's entry when
+`etc.draft.u1.selectivity >= selectivity`, the same safety class as TC) and
+costs a cheap per-move probe; probcut is a *heuristic* test whose pre-check can
+balloon into a full reduced-depth recursive `NWS_midgame`. Every node currently
+pays for probcut's machinery before getting a chance at the cheaper,
+always-safe cutoff. Probcut is worth taking seriously here: instrumented, its
+high probe alone cuts **50.5% of all `NWS_midgame` nodes** on the endgame
+workload.
+
+Moving ETC ahead of probcut (leaving the sort where it is -- ETC does not need
+a sorted list):
+
+| | endgame | midgame |
+|---|---:|---:|
+| nodes | **-3.02%** | +5.04% |
+| Ir | **-3.03%** | +2.15% |
+| D1 misses | +1.36% | +6.55% |
+| **LL data misses** | **+15.0%** | **+27.2%** |
+
+So ~-2.5% weighted instructions, well clear of the noise floor -- but bought
+with a 15-27% increase in last-level misses under A53 geometry. That is
+structurally the *same trade* wave 1 deferred for `DEPTH_TO_LOCAL_ENDGAME=8`
+and `THREAD_LOCAL_HASH_SIZE=13`: fine on this host's large L3, unknown-to-bad
+on an RK3399 with no L3 at all. Not shipped for that reason.
+
+Two caveats from the agent that found it, both worth keeping: `bench/gate.sh`
+passes and `bench/scores.sh` is bit-identical on all 20 positions of the
+primary endgame workload, **but one of 20 midgame positions returns a different
+score and PV** (#10: `+30` -> `+28`). ETC being bound-correct does not make the
+reorder result-preserving in general, because it changes *which* nodes the
+fallible probcut heuristic is applied to -- which is exactly why
+`-selectivity 0` has a 7-erroneous floor in the first place. In scope under
+this session's rules, but not "obviously safe".
 
 ### Instrumentation worth keeping
 
