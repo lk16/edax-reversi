@@ -167,6 +167,47 @@
 	#define USE_CRC32C true
 #endif
 
+/** aarch64: fuse get_moves() with get_potential_moves() (experimental).
+ *
+ * x86 has had a fused get_moves_and_potential() for years; ARM has not, so
+ * move.c's movelist_evaluate_fast() masks the opponent bitboard for its
+ * potential-mobility term and then calls get_moves(), whose NEON path
+ * recomputes the identical AND on the identical register, with no sharing
+ * because it is a real call rather than an inlined site.
+ *
+ * Off by default, and ARM-only: x86 is unaffected either way.  The *correctness*
+ * question that blocked this for two sessions is settled -- fusing requires
+ * get_moves's vertical and diagonal masks to be tightened to match
+ * get_potential_moves's, and a 35,006,761-case differential test (exhaustive
+ * single-bit, structured edge cases, 35 M random disjoint and non-disjoint
+ * pairs) found zero mismatches against both the current formulation and x86's
+ * AVX2 one.  The *performance* question is not: llvm-mca puts the fused caller
+ * plus callee at 354 vs 395 cycles on a Cortex-A53 (-10%) and 222 vs 223 on a
+ * Cortex-A72 (a wash), while the raw instruction count at the hottest call site
+ * is an exact wash (164 vs 164), so the A53 upside rests entirely on the
+ * model's ILP-packing claim being true of real silicon.  This project has three
+ * logged cases of that kind of claim measuring as a regression, so it ships
+ * gated and goes on the Rock race list instead of becoming the ARM default.
+ */
+#ifndef GET_MOVES_FUSE_NEON
+	#define GET_MOVES_FUSE_NEON 0
+#endif
+
+/** aarch64: use the scalar SWAR popcount instead of the NEON round trip.
+ *
+ * bit_count() is called on essentially every mobility, stability and disc-count
+ * computation (193 sites in the shipped ARM binary).  See the comment in
+ * bit.c's bit_count_64() for the full evidence: ARMv8.0-A has no scalar
+ * popcount, so __builtin_popcountll() becomes fmov/CNT/ADDV/fmov, and llvm-mca
+ * puts the scalar SWAR sequence ahead on both RK3399 clusters (A53 14 vs 25
+ * cycles, A72 18 vs 20) while shrinking .text by 752 bytes.  Off by default
+ * because that is a static model's claim about real silicon; on the Rock race
+ * list.  x86 is unaffected (the guard is aarch64-only).
+ */
+#ifndef BIT_COUNT_SWAR_AARCH64
+	#define BIT_COUNT_SWAR_AARCH64 0
+#endif
+
 /** SOLID usage (off by default) */
 #ifndef USE_SOLID
 	#define USE_SOLID false
@@ -284,6 +325,29 @@
  */
 #ifndef IID_DEPTH_REDUCTION
 	#define IID_DEPTH_REDUCTION 2
+#endif
+
+/** Internal Iterative Deepening at null-window nodes as well.
+ *
+ * Upstream's IID (and USE_IID above) only fires in PVS_midgame, i.e. at PV
+ * nodes, which are a vanishing fraction of the tree; NWS_midgame handles the
+ * bulk of it and orders its move list from whatever the transposition table
+ * happens to hold.  This gates a reduced-depth null-window probe there too,
+ * for nodes with no stored move and depth >= IID_NWS_MIN_DEPTH.
+ *
+ * Default off: MEASURED AND REJECTED 2026-12-02, numbers in
+ * docs/optimization-results.md.  The probe is run at selectivity 0 and its
+ * result is only used for ordering, so this is correctness-safe (the stored
+ * entry records its own selectivity, so search_TC_NWS will not take a cutoff
+ * from it that it is not entitled to) -- it just does not pay.
+ */
+#ifndef USE_IID_NWS
+	#define USE_IID_NWS 0
+#endif
+
+/** Minimum depth for the null-window IID probe above. */
+#ifndef IID_NWS_MIN_DEPTH
+	#define IID_NWS_MIN_DEPTH 8
 #endif
 
 /** Use previous search result */

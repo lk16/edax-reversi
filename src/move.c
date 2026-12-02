@@ -328,6 +328,13 @@ void movelist_evaluate_fast(MoveList *movelist, Search *search, const HashData *
 			score += (36 - bit_weighted_count(_mm_extract_epi64(m_pm, 1))) * W_POTENTIAL_MOBILITY; // potential mobility
 			score += get_corner_stability(_mm_cvtsi128_si64(PO)) * W_CORNER_STABILITY; // corner stability
 			score += (36 - bit_weighted_count(_mm_cvtsi128_si64(m_pm))) * W_MOBILITY; // real mobility
+#elif GET_MOVES_FUSE_NEON && USE_SIMD && defined(__ARM_NEON)
+			const uint64_t P = board->opponent ^ move->flipped;
+			const uint64_t O = board->player ^ (move->flipped | x_to_bit(move->x));
+			const uint64x2_t m_pm = get_moves_and_potential_neon(P, O);
+			score += (36 - bit_weighted_count(vgetq_lane_u64(m_pm, 1))) * W_POTENTIAL_MOBILITY; // potential mobility
+			score += get_corner_stability(O) * W_CORNER_STABILITY; // corner stability
+			score += (36 - bit_weighted_count(vgetq_lane_u64(m_pm, 0))) * W_MOBILITY; // real mobility
 #else
 			const uint64_t P = board->opponent ^ move->flipped;
 			const uint64_t O = board->player ^ (move->flipped | x_to_bit(move->x));
@@ -406,6 +413,11 @@ void movelist_evaluate(MoveList *movelist, Search *search, const HashData *hash_
 					score += (36 - bit_weighted_count(_mm_extract_epi64(m_pm, 1))) * W_POTENTIAL_MOBILITY; // potential mobility
 					score += get_edge_stability(board->opponent, board->player) * W_EDGE_STABILITY; // edge stability
 					score += (36 - bit_weighted_count(_mm_cvtsi128_si64(m_pm))) * W_MOBILITY; // real mobility
+#elif GET_MOVES_FUSE_NEON && USE_SIMD && defined(__ARM_NEON)
+					const uint64x2_t m_pm = get_moves_and_potential_neon(board->player, board->opponent);
+					score += (36 - bit_weighted_count(vgetq_lane_u64(m_pm, 1))) * W_POTENTIAL_MOBILITY; // potential mobility
+					score += get_edge_stability(board->opponent, board->player) * W_EDGE_STABILITY; // edge stability
+					score += (36 - bit_weighted_count(vgetq_lane_u64(m_pm, 0))) * W_MOBILITY; // real mobility
 #else
 					score += (36 - get_potential_mobility(board->player, board->opponent)) * W_POTENTIAL_MOBILITY; // potential mobility
 					score += get_edge_stability(board->opponent, board->player) * W_EDGE_STABILITY; // edge stability

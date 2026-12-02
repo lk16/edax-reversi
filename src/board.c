@@ -977,6 +977,67 @@ __m128i vectorcall get_moves_and_potential(__m256i PP, __m256i OO)
 	return _mm_andnot_si128(occupied, _mm_or_si128(_mm256_castsi256_si128(MM), _mm256_extracti128_si256(MM, 1)));	// mask with empties
 }
 
+#elif GET_MOVES_FUSE_NEON && USE_SIMD && defined(__ARM_NEON)
+
+/**
+ * @brief NEON get_moves + get_potential_moves, fused (experimental, see settings.h).
+ *
+ * x86 has had the fused shape above for years; ARM has not, so
+ * move.c's movelist_evaluate_fast() computes `O & 0x7e7e...` for its potential
+ * mobility term and then calls get_moves(), whose NEON path recomputes the
+ * identical AND on the identical register -- with no sharing, because it is a
+ * real call, not an inlined site.
+ *
+ * Fusing needs get_moves's masks *tightened* for the vertical and the two
+ * diagonal directions to match get_potential_moves's (the horizontal mask
+ * already matches).  That tightening only ever drops an opponent disc that sits
+ * on the board edge in the direction of travel, and such a disc can only be the
+ * dead end of a flip chain -- one more step that way is off the board, so the
+ * recurrence's final shift already zeroes its contribution.  x86's own
+ * get_moves_and_potential() above has shipped with exactly this tighter masking
+ * for years, which is independent corroboration.
+ *
+ * Proven, not assumed: a subagent ran a differential test over 35,006,761
+ * cases -- exhaustive single-bit P x O (4096), structured edge cases (rows,
+ * columns, diagonals, checkerboards, the border ring, disjoint and
+ * all-squares), 20 M dense random and 10 M sparse random disjoint pairs, and
+ * 5 M non-disjoint pairs -- comparing this formulation against the current
+ * loose-mask get_moves and against x86's get_moves_avx2 as a third reference.
+ * Zero mismatches.  That equivalence check is what had blocked this change for
+ * two sessions (see docs/TODO.md's deferred list).
+ *
+ * @param P bitboard with player's discs.
+ * @param O bitboard with opponent's discs.
+ * @return legal moves in lane 0, potential moves in lane 1, both masked with empties.
+ */
+uint64x2_t get_moves_and_potential_neon(const uint64_t P, const uint64_t O)
+{
+	const uint64_t E = ~(P | O);				// empties
+	const uint64_t m1 = O & 0x7E7E7E7E7E7E7E7Eull;		// horizontal
+	const uint64_t m8 = O & 0x00FFFFFFFFFFFF00ull;		// vertical  (tightened)
+	const uint64_t m7 = O & 0x007E7E7E7E7E7E00ull;		// diagonals (tightened)
+	const uint64x2_t PP = vdupq_n_u64(P);
+	const uint64x2_t MM1 = vdupq_n_u64(m1);
+	const uint64x2_t MM8 = vdupq_n_u64(m8);
+	const uint64x2_t MM7 = vdupq_n_u64(m7);
+
+	uint64x2_t moves = get_some_moves_neon(PP, MM1, 1);
+	moves = vorrq_u64(moves, get_some_moves_neon(PP, MM8, 8));
+	moves = vorrq_u64(moves, get_some_moves_neon(PP, MM7, 7));
+	moves = vorrq_u64(moves, get_some_moves_neon(PP, MM7, 9));
+
+	// potential moves: one shift each way per direction, no recurrence,
+	// reusing the already-masked mX above instead of re-ANDing O.
+	uint64x2_t pot = vshlq_u64(MM1, vcombine_s64(vcreate_s64(1), vcreate_s64(-1)));
+	pot = vorrq_u64(pot, vshlq_u64(MM8, vcombine_s64(vcreate_s64(8), vcreate_s64(-8))));
+	pot = vorrq_u64(pot, vshlq_u64(MM7, vcombine_s64(vcreate_s64(7), vcreate_s64(-7))));
+	pot = vorrq_u64(pot, vshlq_u64(MM7, vcombine_s64(vcreate_s64(9), vcreate_s64(-9))));
+
+	return vcombine_u64(
+		vcreate_u64((vgetq_lane_u64(moves, 0) | vgetq_lane_u64(moves, 1)) & E),
+		vcreate_u64((vgetq_lane_u64(pot, 0)   | vgetq_lane_u64(pot, 1))   & E));
+}
+
 #endif
 
 

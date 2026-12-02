@@ -544,6 +544,22 @@ int NWS_midgame(Search *search, const int alpha, int depth, Node *parent)
 		// sort the list of moves
 		if (movelist.n_moves > 1) {
 			if (hash_data.move[0] == NOMOVE) hash_get(hash_table, board, hash_code, &hash_data);
+			// IID at null-window nodes too, not just at the PV nodes
+			// PVS_midgame does it at.  Off by default: measured a clear loss
+			// (see settings.h).
+			if (USE_IID_NWS && hash_data.move[0] == NOMOVE && depth >= IID_NWS_MIN_DEPTH) {
+				const int reduced_depth = depth - IID_DEPTH_REDUCTION;
+				if (reduced_depth >= 3) {
+					const int saved_selectivity = search->selectivity;
+					const int saved_pv_extension = search->depth_pv_extension;
+					search->selectivity = 0;
+					search->depth_pv_extension = 0;
+					NWS_midgame(search, alpha, reduced_depth, parent);
+					search->depth_pv_extension = saved_pv_extension;
+					search->selectivity = saved_selectivity;
+					hash_get(hash_table, board, hash_code, &hash_data);
+				}
+			}
 			movelist_evaluate(&movelist, search, &hash_data, alpha, depth + options.inc_sort_depth[search->node_type[search->height]]);
 			movelist_sort(&movelist) ;
 		}

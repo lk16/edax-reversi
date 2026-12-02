@@ -79,7 +79,36 @@ const uint64_t NEIGHBOUR[] = {
  */
 int bit_count_64(const uint64_t b)
 {
-	#if __STDC_VERSION__ >= 202311L
+	#if BIT_COUNT_SWAR_AARCH64 && defined(__aarch64__)
+
+		// Base ARMv8.0-A has no scalar popcount instruction (and neither does
+		// anything before SVE, A76 included), so __builtin_popcountll() below
+		// lowers to a 4-instruction NEON round trip -- fmov into a V register,
+		// CNT, ADDV, fmov back -- paying the GP<->NEON domain-crossing penalty
+		// twice.  The classical SWAR popcount at the bottom of this function
+		// stays entirely in general-purpose registers, and AArch64 encodes each
+		// of its masks as a direct bitmask immediate, so it needs no extra
+		// instructions to materialise them.
+		//
+		// llvm-mca on the two *real compiled* sequences (not hand-written asm;
+		// an earlier hand-written estimate got the A72 sign wrong):
+		//   Cortex-A53  25 cy (NEON)  vs  14 cy (SWAR)
+		//   Cortex-A72  20 cy (NEON)  vs  18 cy (SWAR)
+		// i.e. SWAR wins on both RK3399 clusters despite issuing more
+		// instructions.  Whole-binary effect of enabling this: the NEON idiom
+		// disappears from 193 of 207 sites, "fmov" drops 959 -> 636, and .text
+		// *shrinks* by 752 bytes.  Off by default and ARM-only all the same:
+		// llvm-mca is a static model, this project has three logged cases of
+		// such a prediction measuring as a regression, and the RK3399 is the
+		// only machine that can settle it.  See docs/TODO.md's race list.
+		uint64_t c = b
+			- ((b >> 1) & 0x7777777777777777)
+			- ((b >> 2) & 0x3333333333333333)
+			- ((b >> 3) & 0x1111111111111111);
+		c = ((c + (c >> 4)) & 0x0F0F0F0F0F0F0F0F) * 0x0101010101010101;
+		return  (int)(c >> 56);
+
+	#elif __STDC_VERSION__ >= 202311L
 
 		return stdc_count_ones_ul(b);      // C23 version
 

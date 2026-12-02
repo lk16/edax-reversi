@@ -79,6 +79,11 @@ int get_corner_stability(const uint64_t);
 #else
 	uint64_t get_moves(const uint64_t, const uint64_t);
 	#define	board_get_moves(board)	get_moves((board)->player, (board)->opponent)
+	#if GET_MOVES_FUSE_NEON && USE_SIMD && defined(__ARM_NEON)
+		// experimental fused get_moves + get_potential_moves, see settings.h:
+		// lane 0 = legal moves, lane 1 = potential moves, both masked with empties.
+		uint64x2_t get_moves_and_potential_neon(const uint64_t, const uint64_t);
+	#endif
 #endif
 
 void board_test(void);
