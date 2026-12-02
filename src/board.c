@@ -598,6 +598,17 @@ bool board_check_move(const Board *board, Move *move)
  */
 void board_update(Board *board, const Move *move)
 {
+	// Do NOT replace x_to_bit(move->x) with 1ULL << move->x here, however safe
+	// it looks: root.c's record_best_move() walks the hash table to rebuild the
+	// PV and calls board_update() with a PASS move (x = 64, flipped = 0)
+	// whenever the recorded line passes, which is common in Othello endgames.
+	// X_TO_BIT[64] == 0 makes that a no-op player/opponent swap, matching
+	// board_pass(); 1ULL << 64 is undefined behaviour and was observed
+	// corrupting the board (player & opponent overlap) in a debug build.
+	// docs/TODO.md used to list this as a possible micro-optimisation; it is
+	// load-bearing. Measured bonus: at the one call site that *is* provably
+	// safe, gcc emits byte-identical code for the shift and the table load
+	// anyway.
 	const uint64_t tmp = board->player ^ (move->flipped | x_to_bit(move->x));
 	board->player = board->opponent ^ move->flipped;
 	board->opponent = tmp;
@@ -616,6 +627,7 @@ void board_update(Board *board, const Move *move)
  */
 void board_restore(Board *board, const Move *move)
 {
+	// See board_update() above: move->x can be PASS here too, so x_to_bit().
 	const uint64_t tmp = board->opponent ^ (move->flipped | x_to_bit(move->x));
 	board->opponent = board->player ^ move->flipped;
 	board->player = tmp;
