@@ -1310,3 +1310,55 @@ session's figures on the midgame side. Reference rows for everything below:
 endgame **11.821 s**, midgame **6.053 s**, both at 346205480 / 126050117 nodes.
 Gate at baseline: all four exact checks clean, 7 erroneous on the selective
 endgame workload.
+
+### Wave 1: the knob sweep (node counts only, no timing yet)
+
+Now that node counts may move, the 25 search-policy constants in `settings.h`
+are the cheapest part of the space to explore, so they were swept first. Every
+row is a full `make pgo-build CC=gcc ARCH=x86-64-v3 DFLAGS=...` build screened
+on the *deterministic* outputs only (node counts and the selective workload's
+erroneous count); no timing was taken at this stage, and nothing was raced
+until the whole sweep was in. Node counts are architecture-independent, so this
+table is as true of the RK3399 as of this box.
+
+| variant | endgame nodes | Δ | midgame nodes | Δ | err |
+|---|---:|---:|---:|---:|---:|
+| HEAD | 346205480 | — | 126050117 | — | 7 |
+| `USE_IID=true` | 335979013 | **-2.95%** | 127242564 | +0.95% | 7 |
+| `DEPTH_TO_LOCAL_ENDGAME=8` | 339810478 | -1.85% | 125989695 | -0.05% | 7 |
+| `THREAD_LOCAL_HASH_SIZE=13` | 339829284 | -1.84% | 125967523 | -0.07% | 7 |
+| `THREAD_LOCAL_HASH_SIZE=12` | 341230179 | -1.44% | 125978636 | -0.06% | 7 |
+| `DTLE=8` + `TLH=13` | 337303016 | -2.57% | 125954334 | -0.08% | 7 |
+| `USE_IID` + `DTLE=8` + `TLH=13` | 327384420 | **-5.44%** | 127178597 | +0.90% | 7 |
+| `SORT_ALPHA_DELTA=2` | 342967047 | -0.94% | 124797843 | **-0.99%** | 7 |
+| `SORT_ALPHA_DELTA=4` | 344376985 | -0.53% | 124680560 | **-1.09%** | 7 |
+| `USE_SOLID=true` | 346179217 | -0.01% | 126050117 | +0.00% | 7 |
+| `DEPTH_TO_SHALLOW_SEARCH=7` | 367576121 | +6.17% | 126486236 | +0.35% | 7 |
+| `DEPTH_TO_SHALLOW_SEARCH=8` | 410230245 | +18.49% | 127129987 | +0.86% | 7 |
+| `DEPTH_TO_LOCAL_ENDGAME=12` | 359037495 | +3.71% | 126132935 | +0.07% | 7 |
+| `DEPTH_MIDGAME_TO_ENDGAME=17` | 614870834 | +77.60% | 126050117 | +0.00% | 7 |
+| `DEPTH_MIDGAME_TO_ENDGAME=21` | 4642248447 | +1240.89% | 126050117 | +0.00% | 5 |
+
+Read-offs:
+
+* **`USE_SOLID` is a no-op on these workloads** (-0.01% nodes, byte-identical
+  midgame count). It only merges transpositions once whole lines are full,
+  which on 20-24-empty FFO positions essentially never happens before the
+  solver is already past `SOLID_DEPTH`. Nothing to gain; leave it off.
+* **The two `DEPTH_TO_*` thresholds are on the correct side of their trade
+  already, and the gradient is steep in the wrong direction.** Pushing the
+  register-only shallow solver one level deeper (`DTSS=7`) costs +6.2% nodes
+  and two levels costs +18.5%: losing `NWS_local_endgame`'s transposition
+  cutoffs at 7 empties is far more expensive than the movelist and hash-probe
+  machinery it saves, and the cost compounds because every extra 7-empty node
+  replays a whole 6..1-empty subtree.
+* **`DEPTH_MIDGAME_TO_ENDGAME` in the other direction is a node-count trap in
+  the opposite sense** — raising it makes the *endgame* solver take over nodes
+  the midgame search was handling and explodes the count (+78%, +1241%);
+  lowering it to 13 (measured by a subagent, not raced) *reduces* the count
+  40.6% while moving that work onto `NWS_midgame`, which is 2.8x the static
+  code size and additionally calls `movelist_evaluate`, two `hash_get`s and
+  `search_probcut` per node. Neither direction is a speed lever; this constant
+  encodes a per-node-cost asymmetry that node counts alone cannot price.
+* The four candidates worth a race slot: `USE_IID=true`, `SORT_ALPHA_DELTA`
+  (2 and 4), the thread-local-hash/boundary pair, and their combination.
