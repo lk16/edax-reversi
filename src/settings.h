@@ -326,9 +326,27 @@
 	#define ETC_MIN_DEPTH 5
 #endif
 
-/** bound for usefull move sorting */
+/** bound for usefull move sorting.
+ *
+ * move.c's movelist_evaluate() orders moves with a shallow sub-search
+ * (search_eval_1/2, PVS_shallow) run at `MAX(SCORE_MIN, alpha - this)`.  The
+ * delta buys ordering information about moves that are a little worse than
+ * alpha, at the cost of a wider -- hence more expensive, and less
+ * discriminating -- probe window.
+ *
+ * Swept 2026-12-02 (0/2/4/6/8/16/32) on both benchmark workloads: monotone in
+ * the large, below 8 better and above 8 worse on *both* workloads
+ * independently, with the minimum at 2-4.  At 2: -0.94% nodes on the endgame
+ * workload and -0.99% on the midgame one, -0.96%/-0.91% instructions
+ * (callgrind), -1.5% D1 and -0.4% LL misses (cachegrind, A53 geometry), and
+ * -1.63%/-0.50% wall time (bench/paired.sh -r 12, sem 0.89%/1.22%).  Strictly
+ * better on every instrument measured; see docs/optimization-results.md.
+ *
+ * sort_alpha only ever feeds a move-ordering bonus, never a real alpha/beta
+ * bound, so this cannot make an exact search inexact.
+ */
 #ifndef SORT_ALPHA_DELTA
-	#define SORT_ALPHA_DELTA 8
+	#define SORT_ALPHA_DELTA 2
 #endif
 
 /** Try Node splitting (for parallel search) down to that depth. */
