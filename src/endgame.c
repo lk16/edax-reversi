@@ -738,6 +738,71 @@ static int NWS_shallow_endgame(Search *search, const int alpha)
 	return bestscore;
 }
 
+/**
+ * @brief Enhanced Transposition Cutoff against the thread-local table.
+ *
+ * `search_ETC_NWS()` (search.c) is only ever called from `NWS_midgame()`:
+ * despite `NWS_endgame()`'s doc-comment claiming otherwise, neither endgame
+ * node function does ETC.  Adding it against the *main* table measures badly
+ * (-0.24% nodes for +18% probes into a 200 MB table that is nowhere near
+ * cache-resident, and worse on the RK3399, which has no L3), but
+ * `NWS_local_endgame()` probes `search->thread_table` instead -- 2^10 entries,
+ * 24 KB, L1-resident on every target we care about -- so there the extra probe
+ * per move is cheap enough for the node reduction to be worth having.
+ *
+ * Same structure as `search_ETC_NWS()`: for each move, build the child board,
+ * try a stability cutoff, then a transposition cutoff on the child's stored
+ * upper bound; on a cutoff, store the result for this node and return.  Depth
+ * is `n_empties` and selectivity is always `NO_SELECTIVITY` in this subtree,
+ * so the draft comparison reduces to the child's stored depth.  The
+ * `selectivity >= NO_SELECTIVITY` test is kept (it is an invariant today,
+ * since every thread-table store in this file uses `NO_SELECTIVITY`, but it is
+ * what keeps the cutoff sound if that ever stops being true).
+ *
+ * Unlike `search_ETC_NWS()` this does not accumulate ETC nodes into the node
+ * counter: the moves were already counted when the movelist was built.
+ */
+static bool search_ETC_NWS_local(Search *search, MoveList *movelist, HashTable *hash_table, const uint64_t hash_code, const int alpha, int *score)
+{
+	Move *move;
+	Board next;
+	HashData etc;
+	HashStore store;
+	const int depth = search->n_empties;
+	const int etc_depth = depth - 1;
+	const int beta = alpha + 1;
+
+	CUTOFF_STATS(++statistics.n_etc_try;)
+	foreach_move (move, movelist) {
+		next.opponent = search->board.player ^ (move->flipped | x_to_bit(move->x));
+		next.player = search->board.opponent ^ move->flipped;
+
+		if (USE_SC && alpha <= -NWS_STABILITY_THRESHOLD[depth]) {
+			*score = 2 * get_stability(next.opponent, next.player) - SCORE_MAX;
+			if (*score > alpha) {
+				draft_set(&store.draft, depth, NO_SELECTIVITY, 0, search->hash_table.date);
+				store_set(&store, alpha, beta, *score, move->x);
+				hash_store_thread_local(hash_table, &search->board, hash_code, &store);
+				CUTOFF_STATS(++statistics.n_esc_high_cutoff;)
+				return true;
+			}
+		}
+
+		if (USE_TC && hash_get_thread_local(hash_table, &next, board_get_hash_code(&next), &etc)
+		 && etc.draft.u1.selectivity >= NO_SELECTIVITY && etc.draft.u1.depth >= etc_depth) {
+			*score = -etc.upper;
+			if (*score > alpha) {
+				draft_set(&store.draft, depth, NO_SELECTIVITY, 0, search->hash_table.date);
+				store_set(&store, alpha, beta, *score, move->x);
+				hash_store_thread_local(hash_table, &search->board, hash_code, &store);
+				CUTOFF_STATS(++statistics.n_etc_high_cutoff;)
+				return true;
+			}
+		}
+	}
+	return false;
+}
+
 int NWS_local_endgame(Search *search, const int alpha)
 {
 	HashTable *hash_table = &search->thread_table;
@@ -775,6 +840,10 @@ int NWS_local_endgame(Search *search, const int alpha)
 
 		cost = -search->n_nodes;
 		movelist_evaluate_fast(&movelist, search, &hash_data);
+
+		// enhanced transposition cutoff, against the thread-local table only
+		if (USE_ETC_LOCAL_ENDGAME && search_ETC_NWS_local(search, &movelist, hash_table, hash_code, alpha, &score)) return score;
+
 		bestscore = -SCORE_INF;
 
 		// loop over all moves

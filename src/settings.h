@@ -192,6 +192,28 @@
 	#define USE_ETC true
 #endif
 
+/** enhanced transposition cutoff inside NWS_local_endgame().
+ *
+ * USE_ETC above only reaches NWS_midgame(); the endgame node functions never
+ * did ETC at all.  This one probes the thread-local table (2^10 entries,
+ * 24 KB, L1-resident) for each child of a local-endgame node.
+ *
+ * MEASURED AND REJECTED 2026-12-02, kept here with its numbers so nobody
+ * re-derives it: it does cut the tree (-1.91% nodes on fforum-40-59 -d 60,
+ * -3.00%/-2.58% on the two exact gate files) but the probes cost more than the
+ * nodes they save -- callgrind says +1.05% instructions executed -- and timing
+ * came out inside the noise floor on x86 (+0.48%, serial paired ratio).  The
+ * nodes it removes are the cheap ones at the bottom of the tree; what it adds
+ * is a child-board build plus a CRC plus a probe at every move of every
+ * local-endgame node.  An in-order A53 weights instruction count more heavily
+ * than this box does, so the ARM verdict is, if anything, worse.  Against the
+ * *main* table the same idea is worse still (-0.24% nodes for +18% probes into
+ * a 200 MB table).  See docs/optimization-results.md.
+ */
+#ifndef USE_ETC_LOCAL_ENDGAME
+	#define USE_ETC_LOCAL_ENDGAME 0
+#endif
+
 /** probcut usage. */
 #ifndef USE_PROBCUT
 	#define USE_PROBCUT true
