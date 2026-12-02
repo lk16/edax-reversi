@@ -666,7 +666,7 @@ int PVS_midgame(Search *search, const int alpha, const int beta, int depth, Node
 
 			if (USE_IID && !found) {
 				if (depth == search->n_empties) reduced_depth = depth - ITERATIVE_MIN_EMPTIES;
-				else reduced_depth = depth - 2;
+				else reduced_depth = depth - IID_DEPTH_REDUCTION;
 				if (reduced_depth >= 3) {
 					saved_selectivity = search->selectivity; search->selectivity = 0;
 					depth_pv_extension = search->depth_pv_extension;

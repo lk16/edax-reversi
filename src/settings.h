@@ -245,9 +245,45 @@
 	#error "usage of 2 incompatible algorithms"
 #endif
 
-/** Internal Iterative Deepening. */
+/** Internal Iterative Deepening.
+ *
+ * On since 2026-12-02.  At a PV node with no transposition-table entry,
+ * PVS_midgame runs a reduced-depth search first and orders the move list from
+ * its result.  Upstream ships this off; measured on the production-shaped
+ * workload it is the largest single win found in the 2026-12-02 session:
+ *
+ *   endgame fforum-40-59 -d 60    nodes -2.84%   Ir -1.86%   time -2.52% (sem 0.90%)
+ *   midgame bench-midgame -d 22   nodes +1.57%   Ir +1.60%   time +1.72% (sem 1.34%)
+ *
+ * (all against the same build with IID off, i.e. after SORT_ALPHA_DELTA=2).
+ * It is a real trade, not a free win: the probe costs more than it saves when
+ * the search is far from an exact solve, which is the midgame workload's
+ * shape.  The clamped/exact-solve corner is >90% of production CPU, so the
+ * production-weighted figure is about -2%, and that is why this is on.  Turn
+ * it off with -DUSE_IID=false if a load is midgame-dominated.
+ * Cache behaviour is close to neutral (cachegrind, A53 geometry: endgame D1
+ * -0.1%, LLd -0.4% vs IID off), unlike the hash-boundary knobs measured in the
+ * same session -- see docs/optimization-results.md.
+ */
 #ifndef USE_IID
-	#define USE_IID false
+	#define USE_IID true
+#endif
+
+/** Depth reduction of the IID probe at nodes where depth != n_empties.
+ *
+ * PVS_midgame's IID block uses `depth - ITERATIVE_MIN_EMPTIES` when
+ * depth == n_empties (the final, full-depth pass) and `depth - this` otherwise
+ * -- i.e. for every warm-up iteration of the iterative-deepening ladder, which
+ * is where essentially all of IID's measured effect lives.  At 2 the probe is
+ * nearly a full re-search; a larger reduction is cheaper per node but orders
+ * less well.  Swept 2026-12-02 against IID-off, endgame/midgame instructions:
+ * 1 -> -2.36%/+1.97%, 2 -> -1.86%/+1.60%, 3 and 4 lose the win entirely
+ * (+0.47% and +0.11% nodes).  1 and 2 are too close to separate on this x86
+ * proxy, so the default stays at upstream's hardcoded 2 and 1 is on the Rock
+ * race list.
+ */
+#ifndef IID_DEPTH_REDUCTION
+	#define IID_DEPTH_REDUCTION 2
 #endif
 
 /** Use previous search result */
