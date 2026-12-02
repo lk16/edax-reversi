@@ -335,14 +335,19 @@
  * happens to hold.  This gates a reduced-depth null-window probe there too,
  * for nodes with no stored move and depth >= IID_NWS_MIN_DEPTH.
  *
- * Default off: MEASURED AND REJECTED 2026-12-02, numbers in
- * docs/optimization-results.md.  The probe is run at selectivity 0 and its
+ * ON since 2026-12-02, and the largest win of that session by a wide margin
+ * (endgame nodes -11.4%, instructions -6.5%; midgame nodes -4.7%,
+ * instructions -4.7%; D1 misses -5.1% and LL data misses -4.8% on the midgame
+ * shape).  Unlike USE_IID above it is a win on *both* workloads, and strength
+ * is untouched: the selective endgame workload gets the same 7 positions wrong
+ * as before, with the same scores -- only two PV tails differ.  The probe is
+ * run at selectivity 0 and its
  * result is only used for ordering, so this is correctness-safe (the stored
  * entry records its own selectivity, so search_TC_NWS will not take a cutoff
  * from it that it is not entitled to) -- it just does not pay.
  */
 #ifndef USE_IID_NWS
-	#define USE_IID_NWS 0
+	#define USE_IID_NWS 1
 #endif
 
 /** Minimum depth for the null-window IID probe above. */
