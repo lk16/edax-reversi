@@ -1362,3 +1362,100 @@ Read-offs:
   encodes a per-node-cost asymmetry that node counts alone cannot price.
 * The four candidates worth a race slot: `USE_IID=true`, `SORT_ALPHA_DELTA`
   (2 and 4), the thread-local-hash/boundary pair, and their combination.
+
+### Why this session changed instruments, and what that fixed
+
+The first candidate (ETC in the local endgame, -1.91% nodes) could not be
+settled by `race.sh` at all:
+
+| race | lanes 0,2 | lanes 1,3 | verdict |
+|---|---|---|---|
+| 1 | baseline 11.977 / 12.081 | ETC 11.779 / 11.856 | ETC **-1.76%** |
+| 2 (lanes swapped) | ETC 11.897 / 11.979 | baseline 11.851 / 11.832 | ETC **+0.80%** |
+
+Same binaries, minutes apart: the sign follows the *core assignment*, not the
+change. `race.sh` pins binary A to one core and B to another for the whole
+race, so core-to-core asymmetry is charged to the binaries. `serial.sh`'s
+paired ratio gave +0.48% with a baseline-against-baseline control of ±1% — also
+unable to resolve 1-2%.
+
+Three instruments were added, and together they are what made this session
+converge:
+
+1. **`bench/paired.sh`** — both binaries run simultaneously, half the cores
+   each, mirroring the assignment every repeat, so a repeat *pair* measures
+   each binary once on every core inside a ~25 s window with all cores busy.
+   Noise floor with two copies of the same binary: sd 1.18% per pair, sem
+   0.59% at `-r 8`. A fourth design (sweep A on all cores, then sweep B) was
+   tried first and discarded: pairing 12 s apart gave a per-pair sd of 3.3%.
+2. **callgrind instruction counts** — `valgrind --tool=callgrind` on the race
+   workload itself takes ~3 minutes and is *exactly* reproducible
+   (58,758,812,096 Ir at the baseline). Since several lanes can run at once
+   without corrupting the result, a whole candidate set can be screened in
+   parallel.
+3. **cachegrind with the RK3399's geometry** — `--D1=32768,4,64
+   --LL=524288,16,64 --I1=32768,2,64` models the A53 cluster (its 512 KB L2 is
+   the last level; the chip has no L3). Also deterministic. This is the first
+   instrument in this project that prices *ARM* memory behaviour from the
+   sandbox.
+
+The three together decided every verdict below, and they disagree with node
+counts in both directions — which is the main methodological lesson of the
+session:
+
+| candidate | nodes (endgame) | Ir | D1 misses | LL misses | verdict |
+|---|---:|---:|---:|---:|---|
+| `SORT_ALPHA_DELTA=2` | -0.94% | **-0.96%** | **-1.51%** | **-0.40%** | shipped |
+| `USE_IID=true` | -2.95% | **-2.29%** | -0.34% | -0.10% | shipped |
+| ETC in `NWS_local_endgame` | **-1.91%** | **+1.05%** | +0.3% | -0.1% | rejected |
+| `THREAD_LOCAL_HASH_SIZE=13` | -1.84% | -0.83% | +1.74% | **+10.7%** | deferred to Rock |
+| `DEPTH_TO_LOCAL_ENDGAME=8` | -1.85% | -0.55% | +1.67% | **+14.4%** | deferred to Rock |
+| `DEPTH_TO_SHALLOW_SEARCH=7` | +6.17% | +2.11% | — | — | rejected |
+
+### ETC in the endgame: a real gap, measured, rejected
+
+`search_ETC_NWS()` is only ever called from `NWS_midgame()` (one call site,
+`midgame.c:552`) despite `NWS_endgame()`'s doc-comment claiming ETC is used
+there. So neither endgame node function does ETC at all — a genuine gap, and
+the most promising-looking lead of wave 1.
+
+Implemented against `search->thread_table` (2^10 × 24 B = 24 KB, L1-resident on
+every target, unlike the `-h 21` main table's 50 MB) and measured:
+
+| file | nodes | Δ |
+|---|---:|---:|
+| `fforum-40-59.obf -d 60` | 339591918 | -1.91% |
+| `fforum-1-19.obf -l 60` | 2164112 | -3.00% |
+| `fforum-20-39.obf -l 60` | 104639595 | -2.58% |
+
+and **+1.05% instructions executed** (58,758,812,096 → 59,373,442,527), timing
+inside the noise floor. The nodes ETC removes here are the cheapest in the tree
+(a handful of empties, no movelist, no hash probe of their own); what it adds is
+a child-board construction plus a CRC plus a probe for *every move* of *every*
+local-endgame node, cutoff or not. Against the main table the same idea is
+worse again: -0.24% nodes for +18% more probes into a table that is nowhere
+near cache-resident. Kept behind `USE_ETC_LOCAL_ENDGAME` (default 0) with the
+numbers in `settings.h`.
+
+### The two hash-boundary knobs: an instruction/miss trade, deferred to the Rock
+
+`DEPTH_TO_LOCAL_ENDGAME=8` (nodes with 9-10 empties move from the 24 KB
+thread-local table to the 50 MB main table) and `THREAD_LOCAL_HASH_SIZE=13`
+(the thread-local table grows 24 KB → 197 KB) each cut nodes ~1.85% and
+instructions 0.55-0.83%, and together with `SORT_ALPHA_DELTA=2` they measured
+-1.27% (sem 0.95%) endgame / -1.31% (sem 0.89%) midgame on this box. They are
+**not** shipped, because cachegrind says what they cost:
+
+| variant | D1 misses | Δ | LL data misses | Δ |
+|---|---:|---:|---:|---:|
+| HEAD (before this session) | 308,334,325 | — | 44,941,722 | — |
+| `DEPTH_TO_LOCAL_ENDGAME=8` | 313,470,664 | +1.67% | 51,398,411 | **+14.4%** |
+| `THREAD_LOCAL_HASH_SIZE=13` | 313,706,141 | +1.74% | 49,743,675 | **+10.7%** |
+| both + `SORT_ALPHA_DELTA=2` | 313,172,538 | +1.57% | 55,844,612 | **+24.3%** |
+
+This x86 host has a large L3 that absorbs that; the RK3399 has **no L3**, and
+its A53 cluster's 512 KB L2 is *shared by four workers*, so a 197 KB
+thread-local table per worker is 790 KB of working set in 512 KB of L2 before
+the main table is even considered. 11 M extra DRAM accesses at RK3399 latencies
+is of the same order as the ~1.3 G instructions saved. That is a question only
+the Rock can answer; both are on the race list in `docs/TODO.md`.
