@@ -1475,8 +1475,22 @@ Found by the lead session, prompted by a wave-1 agent's observation that IID
 only ever fires at PV nodes. See commit `6e462e2`: endgame nodes -11.42% /
 Ir -6.50%, midgame nodes -4.74% / Ir -4.69%, midgame D1 -5.05% and LL data
 -4.79%, strength identical (same 7 positions wrong, same scores, two PV tails
-differ). **Gaps: no endgame cachegrind run and no timing race completed** — the
-box was saturated by the subagents' own valgrind jobs and the session ended.
+differ).
+
+The endgame cachegrind run landed just after the session closed, and it answers
+the question that actually mattered for the RK3399: D1 misses 303,701,418 ->
+308,447,302 (**+1.56%**), LL data misses 44,658,652 -> 44,630,856 (**-0.06%**,
+flat). So the 6.5% instruction saving is **not** paid for in DRAM traffic,
+unlike the two hash-boundary knobs deferred above for exactly that reason
+(+14-24% LL misses). The small D1 rise is consistent with the probe touching
+more distinct transposition entries per node while the tree it walks is 11%
+smaller.
+
+**Remaining gap: no timing race.** The box was saturated by the subagents' own
+valgrind jobs and the session ended before `bench/paired.sh` could be run on
+this change; it shipped on the deterministic instruments alone (node counts,
+instruction counts and miss counts, all of which agree in direction and
+magnitude on both workloads). Listed in `docs/TODO.md`.
 
 ### MEASURE, not yet shipped: the move-ordering effort knobs
 

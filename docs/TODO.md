@@ -47,9 +47,12 @@ scores).
    because the lead session ran out of budget to reproduce it and no cachegrind
    data exists for it. Reproduce, get D1/LL, check whether it composes with
    `USE_IID_NWS` (both reshape the same part of the tree), then race.
-2. **The two measurements missing for `USE_IID_NWS`**, which shipped on
-   deterministic evidence alone: an endgame cachegrind run, and a
-   `bench/paired.sh -r 12` race on both workloads.
+2. **The one measurement still missing for `USE_IID_NWS`**, which shipped on
+   deterministic evidence alone: a `bench/paired.sh -r 12` race on both
+   workloads. (The endgame cachegrind run landed just after the session closed
+   and is now recorded: D1 +1.56%, **LL data misses flat at -0.06%** -- so the
+   instruction saving is not paid for in DRAM traffic, which was the open
+   question for the L3-less RK3399.)
 3. **ETC before probcut in `NWS_midgame`** -- weighted Ir about -2.5%, but
    +15%/+27% last-level misses under A53 geometry, i.e. the same trade as the
    two deferred hash-boundary knobs. Needs the Rock, not this sandbox.
