@@ -173,22 +173,34 @@
 #endif
 
 /** Depth to use Solid heuristics */
-#define SOLID_DEPTH 9
+#ifndef SOLID_DEPTH
+	#define SOLID_DEPTH 9
+#endif
 
 /** transposition cutoff usage. */
-#define USE_TC true
+#ifndef USE_TC
+	#define USE_TC true
+#endif
 
 /** stability cutoff usage. */
-#define USE_SC true
+#ifndef USE_SC
+	#define USE_SC true
+#endif
 
 /** enhanced transposition cutoff usage. */
-#define USE_ETC true
+#ifndef USE_ETC
+	#define USE_ETC true
+#endif
 
 /** probcut usage. */
-#define USE_PROBCUT true
+#ifndef USE_PROBCUT
+	#define USE_PROBCUT true
+#endif
 
 /** Use recursive probcut */
-#define USE_RECURSIVE_PROBCUT true
+#ifndef USE_RECURSIVE_PROBCUT
+	#define USE_RECURSIVE_PROBCUT true
+#endif
 
 /** limit recursive probcut level */
 #define LIMIT_RECURSIVE_PROBCUT(x) x
@@ -196,37 +208,55 @@
 /** kogge-stone parallel prefix algorithm usage.
  *  0 -> none, 1 -> move generator, 2 -> stability, 3 -> both.
  */
-#define KOGGE_STONE 2
+#ifndef KOGGE_STONE
+	#define KOGGE_STONE 2
+#endif
 
 /** 1 stage parallel prefix algorithm usage.
  *  0 -> none, 1 -> move generator, 2 -> stability, 3 -> both.
  */
-#define PARALLEL_PREFIX 1
+#ifndef PARALLEL_PREFIX
+	#define PARALLEL_PREFIX 1
+#endif
 
 #if (KOGGE_STONE & PARALLEL_PREFIX)
 	#error "usage of 2 incompatible algorithms"
 #endif
 
 /** Internal Iterative Deepening. */
-#define USE_IID false
+#ifndef USE_IID
+	#define USE_IID false
+#endif
 
 /** Use previous search result */
-#define USE_PREVIOUS_SEARCH true
+#ifndef USE_PREVIOUS_SEARCH
+	#define USE_PREVIOUS_SEARCH true
+#endif
 
 /** Hash-n-way. */
-#define HASH_N_WAY 4
+#ifndef HASH_N_WAY
+	#define HASH_N_WAY 4
+#endif
 
 /** PV extension (solve PV alone sooner) */
-#define USE_PV_EXTENSION true
+#ifndef USE_PV_EXTENSION
+	#define USE_PV_EXTENSION true
+#endif
 
 /** Thread local hash table size */
-#define THREAD_LOCAL_HASH_SIZE 10
+#ifndef THREAD_LOCAL_HASH_SIZE
+	#define THREAD_LOCAL_HASH_SIZE 10
+#endif
 
 /** Swith from endgame to shallow search (faster but less node efficient) at this depth. */
-#define DEPTH_TO_SHALLOW_SEARCH 6
+#ifndef DEPTH_TO_SHALLOW_SEARCH
+	#define DEPTH_TO_SHALLOW_SEARCH 6
+#endif
 
 /** Switch from midgame to endgame search (faster but less node efficient) at this depth. */
-#define DEPTH_TO_LOCAL_ENDGAME 10
+#ifndef DEPTH_TO_LOCAL_ENDGAME
+	#define DEPTH_TO_LOCAL_ENDGAME 10
+#endif
 
 /**
  * Switch from midgame to endgame search (faster but less node efficient) at
@@ -255,28 +285,44 @@
  * not exercise the endgame solver, and a `-d 39` run over the same positions
  * exercises it heavily for the 26+ disc ones and not at all for the rest.
  */
-#define DEPTH_MIDGAME_TO_ENDGAME 15
+#ifndef DEPTH_MIDGAME_TO_ENDGAME
+	#define DEPTH_MIDGAME_TO_ENDGAME 15
+#endif
 
 /** Switch from midgame result (evaluated score) to endgame result (exact score) at this number of empties. */
-#define ITERATIVE_MIN_EMPTIES 10
+#ifndef ITERATIVE_MIN_EMPTIES
+	#define ITERATIVE_MIN_EMPTIES 10
+#endif
 
 /** Store bestmoves in the pv_hash up to this height. */
-#define PV_HASH_HEIGHT 5
+#ifndef PV_HASH_HEIGHT
+	#define PV_HASH_HEIGHT 5
+#endif
 
 /** Try ETC down to this depth. */
-#define ETC_MIN_DEPTH 5
+#ifndef ETC_MIN_DEPTH
+	#define ETC_MIN_DEPTH 5
+#endif
 
 /** bound for usefull move sorting */
-#define SORT_ALPHA_DELTA 8
+#ifndef SORT_ALPHA_DELTA
+	#define SORT_ALPHA_DELTA 8
+#endif
 
 /** Try Node splitting (for parallel search) down to that depth. */
-#define SPLIT_MIN_DEPTH 8
+#ifndef SPLIT_MIN_DEPTH
+	#define SPLIT_MIN_DEPTH 8
+#endif
 
 /** Stop Node splitting (for parallel search) when few move remains.  */
-#define SPLIT_MIN_MOVES_TODO 4
+#ifndef SPLIT_MIN_MOVES_TODO
+	#define SPLIT_MIN_MOVES_TODO 4
+#endif
 
 /** Stop Node splitting (for parallel search) after a few splitting.  */
-#define SPLIT_MAX_SLAVES 3
+#ifndef SPLIT_MAX_SLAVES
+	#define SPLIT_MAX_SLAVES 3
+#endif
 
 /** Number of searched nodes between two clock probes in search_check_timeout().
  *
@@ -290,7 +336,9 @@
  * coarser than that, since no check at all happens inside an endgame subtree).
  * Must be > 0.
  */
-#define TIME_CHECK_NODES 1024
+#ifndef TIME_CHECK_NODES
+	#define TIME_CHECK_NODES 1024
+#endif
 
 /** Branching factor (to adjust alloted time). */
 #define BRANCHING_FACTOR 2.0
@@ -305,6 +353,8 @@
 #define  FAST_PERFT true
 
 /** multi_pv depth */
-#define MULTIPV_DEPTH 10
+#ifndef MULTIPV_DEPTH
+	#define MULTIPV_DEPTH 10
+#endif
 
 #endif /* EDAX_SETTINGS_H */
