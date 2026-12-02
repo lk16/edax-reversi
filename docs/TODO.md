@@ -16,6 +16,128 @@ the endgame solver is never entered. In the 12 *clamped* cells
 corner, so read any "share of runtime" figure as a midgame-corner figure unless
 it says otherwise.
 
+## 2026-12-02 session: what shipped, what is queued
+
+Four changes shipped this session, all search-altering (node counts were
+allowed to move for the first time). Measured with three instruments, two of
+them new and deterministic -- `bench/paired.sh` (mirrored simultaneous timing),
+callgrind instruction counts, and cachegrind under the RK3399 A53's cache
+geometry. See `docs/optimization-results.md`, "Search-altering session
+(2026-12-02)".
+
+| change | endgame | midgame |
+|---|---|---|
+| `SORT_ALPHA_DELTA` 8 -> 2 | nodes -0.94%, Ir -0.96%, time -1.63% | nodes -0.99%, Ir -0.91%, time -0.50% |
+| `USE_IID` false -> true | nodes -2.84%, Ir -1.86%, time -2.52% | nodes +1.57%, Ir +1.60%, time +1.72% |
+| `USE_IID_NWS` (new) | nodes -11.42%, Ir -6.50% | nodes -4.74%, Ir -4.69% |
+| gate/instrument tooling | - | - |
+
+Cumulative, against the session's True Performance Baseline: endgame nodes
+346205480 -> 306676946 (**-11.4%**), midgame 126050117 -> 120074368 (**-4.7%**).
+Correctness gate clean throughout (`bench/gate.sh`), strength unchanged (the
+selective workload still gets exactly the same 7 positions wrong, with the same
+scores).
+
+### Finish these first next session (highest value, cheapest to resolve)
+
+1. **The move-ordering effort knobs** -- `inc_sort_depth={0,-1,-2}` in
+   `options.c` plus clamping `movelist_evaluate`'s `sort_depth` at 1 instead of
+   6 (two one-line changes). A subagent measured endgame **nodes -7.58% / Ir
+   -7.75%**, midgame nodes +0.41%, `bench/gate.sh` clean. Not shipped only
+   because the lead session ran out of budget to reproduce it and no cachegrind
+   data exists for it. Reproduce, get D1/LL, check whether it composes with
+   `USE_IID_NWS` (both reshape the same part of the tree), then race.
+2. **The two measurements missing for `USE_IID_NWS`**, which shipped on
+   deterministic evidence alone: an endgame cachegrind run, and a
+   `bench/paired.sh -r 12` race on both workloads.
+3. **ETC before probcut in `NWS_midgame`** -- weighted Ir about -2.5%, but
+   +15%/+27% last-level misses under A53 geometry, i.e. the same trade as the
+   two deferred hash-boundary knobs. Needs the Rock, not this sandbox.
+4. **`IID_NWS_MIN_DEPTH`** is 8 because that is best under the 90/10 production
+   weighting; 6 is better if a load is more midgame-heavy (endgame Ir -6.11% vs
+   -6.50%, midgame -7.22% vs -4.69%). Worth one Rock data point.
+
+### Rock races added by this session
+
+Each needs `bench/pgo-aarch64.sh NAME` builds (qemu-trained, no Rock build
+time) and follows the rules at the top of the old race list below: a baseline
+lane on each cluster, A72 lanes compared only within the same race, lanes
+swapped when an A72 result is under ~2%.
+
+**A. The four shipped search changes, as a block, and `IID_NWS_MIN_DEPTH`.**
+Node-count wins are architecture-independent, so these should transfer; what
+the Rock settles is whether the A53's narrower pipeline and smaller caches
+change the size of the win.
+
+```sh
+git worktree add /tmp/pre-session 926b85b
+(cd /tmp/pre-session && bench/pgo-aarch64.sh lEdax-pre)
+bench/pgo-aarch64.sh lEdax-post                                   # current HEAD
+DFLAGS=-DIID_NWS_MIN_DEPTH=6 bench/pgo-aarch64.sh lEdax-nws6
+cp bin/lEdax-pre bin/lEdax-pre-dup
+bench/race.sh -d 60 -p problem/fforum-40-59.obf  -r 3 -c "0 1 2 3" lEdax-pre lEdax-pre-dup lEdax-post lEdax-nws6
+bench/race.sh -d 22 -p problem/bench-midgame.obf -r 3 -c "0 1 2 3" lEdax-pre lEdax-pre-dup lEdax-post lEdax-nws6
+bench/race.sh -d 60 -p problem/fforum-40-59.obf -r 3 -c "4 5" lEdax-pre lEdax-post
+bench/race.sh -d 60 -p problem/fforum-40-59.obf -r 3 -c "4 5" lEdax-post lEdax-pre
+```
+
+**B. The two hash-boundary knobs** (instruction wins on x86, +11-24% LL misses
+under A53 geometry -- the whole question is whether an L3-less chip whose A53
+cluster shares 512 KB of L2 between four workers can afford them; a 2^13
+thread-local table is 197 KB per worker, i.e. 790 KB of working set in 512 KB
+of L2).
+
+```sh
+bench/pgo-aarch64.sh lEdax-hashbase
+DFLAGS="-DDEPTH_TO_LOCAL_ENDGAME=8 -DTHREAD_LOCAL_HASH_SIZE=13" bench/pgo-aarch64.sh lEdax-hashknobs
+DFLAGS=-DTHREAD_LOCAL_HASH_SIZE=12 bench/pgo-aarch64.sh lEdax-tlh12
+cp bin/lEdax-hashbase bin/lEdax-hashbase-dup
+bench/race.sh -d 60 -p problem/fforum-40-59.obf -r 3 -c "0 1 2 3" lEdax-hashbase lEdax-hashbase-dup lEdax-hashknobs lEdax-tlh12
+```
+
+**C. The two ARM-only codegen experiments** (both gated off, both x86-neutral,
+both from commit `b03c6a8`). `BIT_COUNT_SWAR_AARCH64` is the broader of the two
+(193 call sites, llvm-mca favours it on both clusters, .text shrinks 752 B);
+`GET_MOVES_FUSE_NEON` is the one whose two-session-old correctness blocker is
+now settled by a 35 M-case differential test, with llvm-mca predicting -10% on
+the A53 and nothing on the A72.
+
+```sh
+bench/pgo-aarch64.sh lEdax-armbase
+DFLAGS=-DBIT_COUNT_SWAR_AARCH64=1 bench/pgo-aarch64.sh lEdax-swar
+DFLAGS=-DGET_MOVES_FUSE_NEON=1   bench/pgo-aarch64.sh lEdax-fuse
+cp bin/lEdax-armbase bin/lEdax-armbase-dup
+bench/race.sh -d 60 -p problem/fforum-40-59.obf  -r 3 -c "0 1 2 3" lEdax-armbase lEdax-armbase-dup lEdax-swar lEdax-fuse
+bench/race.sh -d 22 -p problem/bench-midgame.obf -r 3 -c "0 1 2 3" lEdax-armbase lEdax-armbase-dup lEdax-swar lEdax-fuse
+bench/race.sh -d 60 -p problem/fforum-40-59.obf -r 3 -c "4 5" lEdax-armbase lEdax-swar
+bench/race.sh -d 60 -p problem/fforum-40-59.obf -r 3 -c "4 5" lEdax-swar lEdax-armbase
+```
+
+**D. `IID_DEPTH_REDUCTION=1` vs the default 2** (endgame Ir -2.36% vs -1.86%,
+midgame +1.97% vs +1.60% -- too close to separate on x86, and an in-order A53
+weights instruction count more heavily than this box does).
+
+```sh
+DFLAGS=-DIID_DEPTH_REDUCTION=1 bench/pgo-aarch64.sh lEdax-iidr1
+bench/race.sh -d 60 -p problem/fforum-40-59.obf -r 3 -c "0 1 2 3" lEdax-post lEdax-pre-dup lEdax-iidr1 lEdax-post
+```
+
+### Dead ends closed this session (do not redo)
+
+`USE_SOLID` (dead as wired, not merely off); `DEPTH_TO_SHALLOW_SEARCH` 7/8;
+`DEPTH_MIDGAME_TO_ENDGAME` either direction; `ITERATIVE_MIN_EMPTIES` 8/12;
+disabling `USE_PV_EXTENSION` or the root aspiration ladder; `PV_HASH_HEIGHT`;
+ETC in the endgame (`USE_ETC_LOCAL_ENDGAME`, kept gated off with its numbers);
+`ETC_MIN_DEPTH` 3/4/7/9; retuning `NWS_STABILITY_THRESHOLD` uniformly either
+way; `HASH_SHORT_KEY`; hash replacement ranked by depth instead of cost;
+hoisting the duplicate `eval_sigma` call; replacing the `SquareList` with
+bitboard extraction; dropping `W_CORNER_STABILITY` or the real-mobility term
+from the fast ordering path; the `sort_depth == 0` full-evaluator call;
+packing `eval_sum`'s feature loads; killer/counter-move tables; a heap instead
+of `move_next_best`'s selection sort; enabling the disabled NEON stability
+blocks; `x_to_bit` -> shift (unsafe: `record_best_move()` passes PASS).
+Each with its killing number in `docs/optimization-results.md`.
+
 ## Next Rock session: race list
 
 Everything below is sandbox-only evidence (`llvm-mca`, x86 proxy races) for
