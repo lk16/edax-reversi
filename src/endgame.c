@@ -214,6 +214,13 @@ static inline int solve_2(const uint64_t player, const uint64_t opponent, const 
  * @param alpha Alpha bound.
  * @return The final score, as a disc difference.
  */
+// solve_3..solve_6 (below) use `(UINT64_C(1) << xN)` instead of x_to_bit(xN)
+// at their own recursive call sites. x_to_bit() stays a table lookup
+// everywhere else, because X_TO_BIT[64..65] is a deliberate PASS/NOMOVE
+// hack a shift cannot reproduce (docs/TODO.md). x1..x6 here are different:
+// they come only from SquareList traversal with n_empties asserted equal to
+// 3..6 (see the bit_count() asserts in solve_4/5/6), so they are always real
+// squares in [0,63] -- the PASS sentinel never reaches this call chain.
 static int solve_3(const uint64_t player, const uint64_t opponent, const int alpha, int x1, int x2, int x3, const int parity, int64_t *n_nodes)
 {
 	uint64_t flipped, next_player, next_opponent;
@@ -252,20 +259,20 @@ static int solve_3(const uint64_t player, const uint64_t opponent, const int alp
 
 	// best move alphabeta search
 	if ((NEIGHBOUR[x1] & opponent) && (flipped = flip(x1, player, opponent))) {
-		next_player = opponent ^ flipped; next_opponent = player ^ (flipped | x_to_bit(x1));
+		next_player = opponent ^ flipped; next_opponent = player ^ (flipped | (UINT64_C(1) << x1));
 		bestscore = solve_2(next_player, next_opponent, alpha, x2, x3, n_nodes);
 		if (bestscore >= beta) return bestscore;
 	} else bestscore = -SCORE_INF;
 
 	if ((NEIGHBOUR[x2] & opponent) && (flipped = flip(x2, player, opponent))) {
-		next_player = opponent ^ flipped; next_opponent = player ^ (flipped | x_to_bit(x2));
+		next_player = opponent ^ flipped; next_opponent = player ^ (flipped | (UINT64_C(1) << x2));
 		score = solve_2(next_player, next_opponent, alpha, x1, x3, n_nodes);
 		if (score >= beta) return score;
 		else if (score > bestscore) bestscore = score;
 	}
 
 	if ((NEIGHBOUR[x3] & opponent) && (flipped = flip(x3, player, opponent))) {
-		next_player = opponent ^ flipped; next_opponent = player ^ (flipped | x_to_bit(x3));
+		next_player = opponent ^ flipped; next_opponent = player ^ (flipped | (UINT64_C(1) << x3));
 		score = solve_2(next_player, next_opponent, alpha, x1, x2, n_nodes);
 		if (score > bestscore) bestscore = score;
 	}
@@ -273,20 +280,20 @@ static int solve_3(const uint64_t player, const uint64_t opponent, const int alp
 	if (bestscore == -SCORE_INF) {
 		// pass
 		if ((NEIGHBOUR[x1] & player) && (flipped = flip(x1, opponent, player))) {
-			next_player = player ^ flipped; next_opponent = opponent ^ (flipped | x_to_bit(x1));
+			next_player = player ^ flipped; next_opponent = opponent ^ (flipped | (UINT64_C(1) << x1));
 			bestscore = -solve_2(next_player, next_opponent, -beta, x2, x3, n_nodes);
 			if (bestscore <= alpha) return bestscore;
 		} else bestscore = SCORE_INF;
 
 		if ((NEIGHBOUR[x2] & player) && (flipped = flip(x2, opponent, player))) {
-			next_player = player ^ flipped; next_opponent = opponent ^ (flipped | x_to_bit(x2));
+			next_player = player ^ flipped; next_opponent = opponent ^ (flipped | (UINT64_C(1) << x2));
 			score = -solve_2(next_player, next_opponent, -beta, x1, x3, n_nodes);
 			if (score <= alpha) return score;
 			else if (score < bestscore) bestscore = score;
 		}
 
 		if ((NEIGHBOUR[x3] & player) && (flipped = flip(x3, opponent, player))) {
-			next_player = player ^ flipped; next_opponent = opponent ^ (flipped | x_to_bit(x3));
+			next_player = player ^ flipped; next_opponent = opponent ^ (flipped | (UINT64_C(1) << x3));
 			score = -solve_2(next_player, next_opponent, -beta, x1, x2, n_nodes);
 			if (score < bestscore) bestscore = score;
 		}
@@ -370,27 +377,27 @@ static int solve_4(const uint64_t player, const uint64_t opponent, const int alp
 
 	// best move alphabeta search
 	if ((NEIGHBOUR[x1] & opponent) && (flipped = flip(x1, player, opponent))) {
-			next_player = opponent ^ flipped; next_opponent = player ^ (flipped | x_to_bit(x1));
+			next_player = opponent ^ flipped; next_opponent = player ^ (flipped | (UINT64_C(1) << x1));
 			bestscore = solve_3(next_player, next_opponent, alpha, x2, x3, x4, parity ^ QUADRANT_ID[x1], n_nodes);
 		if (bestscore <= alpha) return bestscore;
 	} else bestscore = SCORE_INF;
 
 	if ((NEIGHBOUR[x2] & opponent) && (flipped = flip(x2, player, opponent))) {
-		next_player = opponent ^ flipped; next_opponent = player ^ (flipped | x_to_bit(x2));
+		next_player = opponent ^ flipped; next_opponent = player ^ (flipped | (UINT64_C(1) << x2));
 			score = solve_3(next_player, next_opponent, alpha, x1, x3, x4, parity ^ QUADRANT_ID[x2], n_nodes);
 		if (score <= alpha) return score;
 		else if (score < bestscore) bestscore = score;
 	}
 
 	if ((NEIGHBOUR[x3] & opponent) && (flipped = flip(x3, player, opponent))) {
-		next_player = opponent ^ flipped; next_opponent = player ^ (flipped | x_to_bit(x3));
+		next_player = opponent ^ flipped; next_opponent = player ^ (flipped | (UINT64_C(1) << x3));
 			score = solve_3(next_player, next_opponent, alpha, x1, x2, x4, parity ^ QUADRANT_ID[x3], n_nodes);
 		if (score <= alpha) return score;
 		else if (score < bestscore) bestscore = score;
 	}
 
 	if ((NEIGHBOUR[x4] & opponent) && (flipped = flip(x4, player, opponent))) {
-		next_player = opponent ^ flipped; next_opponent = player ^ (flipped | x_to_bit(x4));
+		next_player = opponent ^ flipped; next_opponent = player ^ (flipped | (UINT64_C(1) << x4));
 			score = solve_3(next_player, next_opponent, alpha, x1, x2, x3, parity ^ QUADRANT_ID[x4], n_nodes);
 		if (score < bestscore) bestscore = score;
 	}
@@ -473,7 +480,7 @@ static int solve_5(const uint64_t player, const uint64_t opponent, const int alp
 	#define SOLVE_5_TRY(x, a, b, c, d) \
 		if ((((parity & QUADRANT_ID[x]) != 0) == pass) \
 		 && (NEIGHBOUR[x] & opponent) && (flipped = flip(x, player, opponent))) { \
-			score = solve_4(opponent ^ flipped, player ^ (flipped | x_to_bit(x)), \
+			score = solve_4(opponent ^ flipped, player ^ (flipped | (UINT64_C(1) << x)), \
 				alpha, a, b, c, d, parity ^ QUADRANT_ID[x], n_nodes); \
 			if (score >= beta) return score; \
 			else if (score > bestscore) bestscore = score; \
@@ -557,7 +564,7 @@ static int solve_6(const uint64_t player, const uint64_t opponent, const int alp
 	#define SOLVE_6_TRY(x, a, b, c, d, e) \
 		if ((((parity & QUADRANT_ID[x]) != 0) == pass) \
 		 && (NEIGHBOUR[x] & opponent) && (flipped = flip(x, player, opponent))) { \
-			score = -solve_5(opponent ^ flipped, player ^ (flipped | x_to_bit(x)), \
+			score = -solve_5(opponent ^ flipped, player ^ (flipped | (UINT64_C(1) << x)), \
 				-beta, a, b, c, d, e, parity ^ QUADRANT_ID[x], n_nodes); \
 			if (score >= beta) return score; \
 			else if (score > bestscore) bestscore = score; \
