@@ -1998,46 +1998,50 @@ above):
 Consistently beats noise, same direction, both workloads, matching the
 node-count deltas above.
 
-**`valgrind --tool=cachegrind` was attempted on this change and abandoned,
-not used as evidence.** First reading looked alarming -- Ir *up* 8.24% on
-the midgame instrument and 0.64% on the endgame one, despite fewer nodes,
-which would have meant "fewer nodes, but each one costs more, net loss."
-Re-running the *identical* binary and command a second time to confirm
-before writing that up gave a wildly different number: 935,728,955 Ir the
-first time, 32,336,060,083 Ir (35x higher) the second time, for the same
-deterministic search. Suspecting a real bug (undefined behaviour reading
-stale/uninitialized memory was the leading theory, since node counts and
-`bench/scores.sh` output stayed perfectly deterministic natively throughout
-— ruling out anything the engine's own logic could see), a `-O0 -g` debug
-build with assertions enabled was run next: same correct node count, no
-assertion failures. Then, to isolate whether this was specific to the new
-code, **the unmodified baseline binary was re-run under cachegrind twice and
-showed the identical instability** (864,495,281 Ir one run, 31,211,031,348
-the next, same binary, same command). This proves the instability is a
-pre-existing property of this valgrind/host/workload combination, not
-something this change introduced or exposed -- but it also means cachegrind
-cannot be trusted for *any* comparison on this specific workload shape on
-this host until the cause is found. Root cause not identified within
-budget (leading unconfirmed guess: something ASLR- or heap-layout-sensitive
-in how valgrind's own allocator interacts with the ~50 MB `-h 21` hash
-table allocation, perturbing cache/branch-prediction simulation state in a
-way real hardware's MMU doesn't -- not re-derived carefully enough to state
-as fact). Flagged in `docs/TODO.md` for whoever next reaches for cachegrind
-on a `-h 21`-sized workload. The wall-clock numbers above, independently
-reproduced three times with a stable noise floor, are what this entry's
-ship decision rests on.
+### Deterministic instruction counts, and a correction
 
-### A second oddity, isolated but not chased further
+`valgrind --tool=cachegrind --cache-sim=no`, plain builds of `38364ee`
+(before) and `5b05595` (after), `-n 1 -h 21 -selectivity 0`. Midgame run
+twice per build; repeats differ by under 100 instructions.
 
-While trying to attribute the combined change's effect between its two
-knobs, each knob was tested alone (`inc_sort_depth` changed with
-`SORT_DEPTH_MAX` left at the upstream 6; `SORT_DEPTH_MAX` changed with
-`inc_sort_depth` left at upstream `{0,-2,-3}`) via `DFLAGS`-overridden
-builds. Both isolated-knob binaries ran fine natively (normal node counts,
-normal wall time) but under cachegrind on the midgame workload read
-~32-33 billion Ir -- the same order of magnitude as the "high" reading in
-the bimodal instability above, suggesting this is the same underlying
-phenomenon rather than a second, independent one. Not chased further given
-the combined (shipped) binary's own wall-clock numbers already answered the
-only question that mattered (does it win); the per-knob attribution this
-was trying to establish is not recorded as a result.
+| workload | Ir before | Ir after | Ir | nodes |
+|---|---:|---:|---:|---:|
+| `bench-midgame -d 22` | 33,034,875,381 | 32,336,064,836 | **-2.12%** | -2.18% |
+| `fforum-40-59 -d 60` | 55,268,469,978 | 52,998,307,844 | **-4.11%** | -3.72% |
+
+**Correction: commit `5b05595`'s message (and an earlier version of this
+section) reports a 35x run-to-run cachegrind instability. There is none.**
+The ~900 M readings passed `-solve ../problem/bench-midgame.obf` from `bin/`,
+a file that did not exist at the time, so those runs only loaded the eval
+weights, with output redirected to `/dev/null`. The "+8% Ir" reading came
+from one of them, and a later PGO-baseline-vs-plain-build comparison was not
+like for like either. Lesson: check the solver's node-count line before
+reading any valgrind total.
+
+Per-knob split (midgame, same flags): `inc_sort_depth` alone gives about all
+of the win (32.32 B); `SORT_DEPTH_MAX=1` alone is flat (33.08 B).
+
+## Wave 3 (2026-12-04): four areas, nothing shipped
+
+Unless marked "verified", numbers are as reported by the investigating agent
+and were not reproduced.
+
+* **Lazy / partial move scoring.** No useful safe bound exists
+  (`W_MOBILITY` swamps the cheap terms), and cheap-score rank predicts the
+  full rank poorly (Spearman 0.32-0.38; true best outside the cheap top 3 in
+  28-56% of sampled nodes). Not built.
+* **Cheaper approximate ordering terms** (nodes, endgame / midgame):
+  truncated mobility fill +13.0% / +0.5%; unweighted real mobility +6.4% /
+  +1.9%; corner-only stability +2.3% / +1.3%; unweighted potential mobility
+  -0.008% / +0.06% (under 0.1% instructions). A meaningless tie-break
+  control moved nodes +1.9% / -0.2%. All rejected.
+* **Multi-cut in `NWS_midgame`** (gated on `selectivity < NO_SELECTIVITY`).
+  Verified with `M=3, C=2, R=3, MIN_DEPTH=9`: `fforum-40-59 -d 60`
+  295,258,637 -> 13,260,429,637 nodes (45x), erroneous scores 7 -> 10;
+  exact `fforum-20-39` nodes doubled. Rejected. The agent reported -39% nodes
+  for `M=3, C=2` without naming `R`/`MIN_DEPTH` or leaving a log; not
+  reproduced, do not rely on it. Prototype not committed.
+* **Eval layout and arithmetic.** Merging the small diagonal features into
+  pair tables saves 4-8 loads (`llvm-mca` -2% to -8%) but raises A53-geometry
+  D1 misses 9-19% and LL misses 7-31%. Wide index loads plus lane extraction
+  are no faster on znver2; branchless `eval_scale` is a wash. All rejected.

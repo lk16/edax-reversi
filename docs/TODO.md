@@ -47,12 +47,9 @@ scores).
    *cost* -- the sign flips once composed). `bench/race.sh`, 3 independent
    sessions per workload: endgame -2.8% to -4.5%, midgame -1.7% to -4.2%,
    both clear of noise. `bench/scores.sh` bit-identical to HEAD on both
-   workloads (same answers, fewer nodes). **cachegrind could not be gotten
-   for this**: the host/valgrind combination showed a 35x run-to-run Ir
-   swing on this workload for *both* this change and the unmodified
-   baseline (see below, "cachegrind unreliable on -h 21-sized workloads") --
-   shipped on wall-clock evidence alone, same as `USE_IID_NWS` originally
-   was. Full writeup: `docs/optimization-results.md`, "Picking up the
+   workloads (same answers, fewer nodes). Deterministic Ir (cachegrind, `--cache-sim=no`): endgame **-4.11%**,
+   midgame **-2.12%**. The cachegrind instability claimed in that commit's
+   message was a wrong input path, not real. Full writeup: `docs/optimization-results.md`, "Picking up the
    2026-12-02 session's biggest unfinished lead".
 2. **The one measurement still missing for `USE_IID_NWS`**, which shipped on
    deterministic evidence alone: a `bench/paired.sh -r 12` race on both
@@ -214,22 +211,12 @@ up ("`x_to_bit` -> shift (unsafe: `record_best_move()` passes PASS)") --
 that one touched call sites that can see PASS; this one doesn't touch any of
 them. Do not conflate the two when reading that list.
 
-### cachegrind unreliable on `-h 21`-sized workloads, this sandbox, this session
+### Wave 3 (2026-12-04): closed, do not redo
 
-`valgrind --tool=cachegrind` gave a 35x run-to-run swing in Ir (935M vs 32B)
-for the *identical* binary and command on `bench-midgame.obf -d 22
--selectivity 0 -n 1 -h 21`, confirmed on both the move-ordering change and
-the unmodified baseline -- i.e. a pre-existing instability in this
-valgrind/host/workload combination, not something either change introduced.
-Did not reproduce on the smaller exact-solve proxy workloads
-(`fforum-1-19.obf`/`fforum-20-39.obf` at `-l 60`, no `-h 21` override, i.e.
-the default smaller hash table) used successfully elsewhere this session and
-in prior sessions for the pure-speedup commits above. Leading unconfirmed
-guess: something about the ~50 MB `-h 21` allocation interacting badly with
-valgrind's own allocator/ASLR. Not root-caused within this session's budget.
-**Before trusting a cachegrind number on any `-h 21` (or larger) workload,
-run it twice and confirm it reproduces** -- this session didn't, the first
-time, and almost shipped a wrong conclusion because of it.
+Lazy/partial move scoring; cheaper approximations of the mobility and corner
+stability ordering terms; multi-cut with `R=3, MIN_DEPTH=9` (45x nodes);
+merged small-feature eval tables; wide-load index extraction; branchless
+`eval_scale`. Numbers in `docs/optimization-results.md`, "Wave 3".
 
 ## Next Rock session: race list
 
