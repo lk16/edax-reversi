@@ -1231,11 +1231,12 @@ bool search_ETC_NWS(Search *search, MoveList *movelist, uint64_t hash_code, cons
 		int64_t n_etc_nodes = 0;
 
 
+		const uint64_t P = search->board.player, O = search->board.opponent;
 		CUTOFF_STATS(++statistics.n_etc_try;)
 		foreach_move (move, movelist) {
 			// TODO: existing function ?
-			next.opponent = search->board.player ^ (move->flipped | x_to_bit(move->x));
-			next.player = search->board.opponent ^ move->flipped;
+			next.opponent = P ^ (move->flipped | x_to_bit(move->x));
+			next.player = O ^ move->flipped;
 			SEARCH_UPDATE_ALL_NODES(n_etc_nodes);
 
 			if (USE_SC && alpha <= -NWS_STABILITY_THRESHOLD[search->n_empties]) {
