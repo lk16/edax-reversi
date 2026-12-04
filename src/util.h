@@ -27,6 +27,20 @@ struct Move;
 struct Line;
 
 /*
+ * Compiler hint: do not clone this function's body into each of its
+ * callers/call sites (the opposite of inline).  Used where -Ofast's loop
+ * unrolling would otherwise duplicate a non-trivial function body once per
+ * unrolled iteration for no benefit.
+ */
+#if defined(__GNUC__) || defined(__clang__)
+	#define NOINLINE __attribute__((noinline))
+#elif defined(_MSC_VER)
+	#define NOINLINE __declspec(noinline)
+#else
+	#define NOINLINE
+#endif
+
+/*
  * Memory
  */
 size_t adjust_size(const size_t, const size_t);

@@ -483,7 +483,7 @@ static void hash_set(Hash *hash, SpinLock *spin, const Board *board, const HashD
  * @param data Hash data to update in place.
  * @param store Data to merge in.
  */
-static inline void data_merge(HashData *data, const HashStore *store)
+static NOINLINE void data_merge(HashData *data, const HashStore *store)
 {
 	if (data->draft.u2.depth_selectivity == store->draft.u2.depth_selectivity) data_update(data, store);
 	else data_upgrade(data, store);
