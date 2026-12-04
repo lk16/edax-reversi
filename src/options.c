@@ -21,7 +21,10 @@
 Options options = {
 	22, // hash table size ~ (24 * (2^22 + 3)) * 1.125 ~ 110 Mb
 
-	{0,-2,-3}, // inc_sort_depth
+	{0,-1,-2}, // inc_sort_depth -- shallower than upstream's {0,-2,-3}: measured
+	           // endgame nodes -5.89% / Ir -5.76%, midgame +0.30%, 2026-12-02
+	           // session (docs/optimization-results.md, "move-ordering effort
+	           // knobs"), reproduced and shipped 2026-12-04.
 
 	1, // n_task (will be set to system available cpus at run-time)
 	false, // cpu_affinity

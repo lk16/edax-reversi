@@ -392,7 +392,7 @@ void movelist_evaluate(MoveList *movelist, Search *search, const HashData *hash_
 		sort_depth = (depth - 15) / 3;
 		if (hash_data->upper < alpha) sort_depth -= 2;
 		if (n_empties >= 27) ++sort_depth;
-		if (sort_depth < 0) sort_depth = 0; else if (sort_depth > 6) sort_depth = 6;
+		if (sort_depth < 0) sort_depth = 0; else if (sort_depth > SORT_DEPTH_MAX) sort_depth = SORT_DEPTH_MAX;
 
 		sort_alpha = MAX(SCORE_MIN, alpha - SORT_ALPHA_DELTA);
 

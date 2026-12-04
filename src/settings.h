@@ -454,6 +454,27 @@
 	#define SORT_ALPHA_DELTA 2
 #endif
 
+/*
+ * movelist_evaluate()'s move-ordering effort clamp. sort_depth>=3 runs a real
+ * PVS_shallow() alpha-beta sub-search purely to score one move for ordering;
+ * clamping it away is a node-count win, not just a cost win, because deeper
+ * ordering search is itself nodes spent. Swept 2026-12-02: 6 (upstream) -> 2
+ * is endgame nodes -3.81%/Ir -4.27%, midgame -0.21%; -> 1 is endgame
+ * -6.87%/Ir -7.12%, midgame +0.42%; -> 0 is endgame -4.34%, midgame +0.80%.
+ * 1 is the sweep's own choice -- the best endgame number with a midgame cost
+ * still an order of magnitude under the endgame win, and composed with the
+ * `inc_sort_depth` change above (SORT_DEPTH_MAX 1 + inc_sort_depth
+ * {0,-1,-2}) the combination measured endgame nodes -7.58%/Ir -7.75% versus
+ * either alone. bench/gate.sh clean (fforum-1-19 bit-identical at 2243787
+ * nodes exact; selective workload still exactly 7 erroneous). See
+ * docs/optimization-results.md, "move-ordering effort knobs", reproduced and
+ * shipped 2026-12-04 (the 2026-12-02 session measured but ran out of budget
+ * to ship it, pending reproduction and cachegrind data).
+ */
+#ifndef SORT_DEPTH_MAX
+	#define SORT_DEPTH_MAX 1
+#endif
+
 /** Try Node splitting (for parallel search) down to that depth. */
 #ifndef SPLIT_MIN_DEPTH
 	#define SPLIT_MIN_DEPTH 8
