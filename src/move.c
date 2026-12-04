@@ -303,6 +303,10 @@ void movelist_evaluate_fast(MoveList *movelist, Search *search, const HashData *
 	Board *board = &search->board;
 	Move *move;
 	int w_parity, score;
+	// hash_data is never written here; hoisting the two hash-move squares
+	// avoids reloading them from memory on every move and lets the compiler
+	// pass them by value instead of threading the pointer through the loop.
+	const int hash_move_0 = hash_data->move[0], hash_move_1 = hash_data->move[1];
 	// Accumulated locally and flushed once: nothing in the loop body reads
 	// the node count, so the total stored is bit-identical.
 	int64_t n_sort_nodes = 0;
@@ -314,8 +318,8 @@ void movelist_evaluate_fast(MoveList *movelist, Search *search, const HashData *
 
 	foreach_move (move, movelist) {
 		if (move_wipeout(move, board)) score = W_WIPEOUT;
-		else if (move->x == hash_data->move[0]) score = W_HASH_MOVE_0;
-		else if (move->x == hash_data->move[1]) score = W_HASH_MOVE_1;
+		else if (move->x == hash_move_0) score = W_HASH_MOVE_0;
+		else if (move->x == hash_move_1) score = W_HASH_MOVE_1;
 		else {
 			SEARCH_UPDATE_ALL_NODES(n_sort_nodes);
 
@@ -397,10 +401,14 @@ void movelist_evaluate(MoveList *movelist, Search *search, const HashData *hash_
 		else if (n_empties < 30) w_parity = W_HIGH_PARITY;
 		else w_parity = 0;
 
+		// hash_data is never written in this branch; see
+		// movelist_evaluate_fast() for why this hoist is taken.
+		const int hash_move_0 = hash_data->move[0], hash_move_1 = hash_data->move[1];
+
 		foreach_move (move, movelist) {
 			if (move_wipeout(move, board)) score = W_WIPEOUT;
-			else if (move->x == hash_data->move[0]) score = W_HASH_MOVE_0;
-			else if (move->x == hash_data->move[1]) score = W_HASH_MOVE_1;
+			else if (move->x == hash_move_0) score = W_HASH_MOVE_0;
+			else if (move->x == hash_move_1) score = W_HASH_MOVE_1;
 			else {
 
 				score = SQUARE_VALUE[move->x]; // square type
