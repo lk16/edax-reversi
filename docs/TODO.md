@@ -40,17 +40,11 @@ scores).
 
 ### Finish these first next session (highest value, cheapest to resolve)
 
-1. ~~**The move-ordering effort knobs**~~ -- **DONE 2026-12-04**, commit
-   `5b05595`. Reproduced and shipped: composes with `USE_IID_NWS` but with
-   diminished returns, not additively -- endgame nodes **-3.72%** (vs the
-   standalone -7.58%), midgame nodes **-2.18%** (vs standalone's own +0.41%
-   *cost* -- the sign flips once composed). `bench/race.sh`, 3 independent
-   sessions per workload: endgame -2.8% to -4.5%, midgame -1.7% to -4.2%,
-   both clear of noise. `bench/scores.sh` bit-identical to HEAD on both
-   workloads (same answers, fewer nodes). Deterministic Ir (cachegrind, `--cache-sim=no`): endgame **-4.11%**,
-   midgame **-2.12%**. The cachegrind instability claimed in that commit's
-   message was a wrong input path, not real. Full writeup: `docs/optimization-results.md`, "Picking up the
-   2026-12-02 session's biggest unfinished lead".
+1. ~~**The move-ordering effort knobs**~~ -- **half shipped, half reverted,
+   2026-12-04.** `SORT_DEPTH_MAX=1` is kept. `inc_sort_depth={0,-1,-2}` costs
+   20-29% nodes on `bench-high -d 39` although it wins on both race
+   workloads; do not re-apply it. See `docs/optimization-results.md`, "Wave 4
+   and the final build".
 2. **The one measurement still missing for `USE_IID_NWS`**, which shipped on
    deterministic evidence alone: a `bench/paired.sh -r 12` race on both
    workloads. (The endgame cachegrind run landed just after the session closed
@@ -217,6 +211,12 @@ Lazy/partial move scoring; cheaper approximations of the mobility and corner
 stability ordering terms; multi-cut with `R=3, MIN_DEPTH=9` (45x nodes);
 merged small-feature eval tables; wide-load index extraction; branchless
 `eval_scale`. Numbers in `docs/optimization-results.md`, "Wave 3".
+
+### Wave 4 (2026-12-04): closed
+
+`NWS_midgame` hash-recompute split (this supersedes "Flagged, not
+implemented" above); larger move-ordering weight retunes; compiler flags for
+ARM. Left open, x86 only: `-fno-pie -no-pie` (about -4% Ir, not timed).
 
 ## Next Rock session: race list
 
@@ -389,29 +389,19 @@ bench/race.sh -d 60 -p problem/fforum-40-59.obf -r 3 -c "4 5" lEdax-pure5-pre lE
 bench/race.sh -d 60 -p problem/fforum-40-59.obf -r 3 -c "4 5" lEdax-pure5-post lEdax-pure5-pre
 ```
 
-**6. The 2026-12-04 session's move-ordering effort knobs** (commit `5b05595`
-— reproduces 2026-12-02's biggest unshipped lead). Node counts move on this
-one (search-altering), so unlike item 5 this also needs the strength check
-repeated on the Rock build before trusting the speed number: run
-`bench/gate.sh`-equivalent checks (`-n 1`/`-n 4` exact solves zero
-erroneous, selective-workload erroneous count at or below 7/20) on both
-binaries under qemu first, exactly as this session did on x86, *then* race.
-Composition with `USE_IID_NWS` roughly halved the endgame win and flipped
-the midgame figure from a small cost to a real win on x86 — the ARM
-composition could differ again; this is the actual open question for this
-race, not just "does it transfer."
+**6. The 2026-12-04 search-altering changes** (`SORT_DEPTH_MAX=1` and
+`W_LOW_PARITY=256`; `inc_sort_depth` is back to upstream). Node counts move;
+`bench/pgo-aarch64.sh` already runs the exact-solve checks.
 
 ```sh
-git worktree add /tmp/pre-sortknobs 38364ee
-(cd /tmp/pre-sortknobs && bench/pgo-aarch64.sh lEdax-sortknobs-pre)   # from repo root, adjust path
-bench/pgo-aarch64.sh lEdax-sortknobs-post                             # current HEAD
-cp bin/lEdax-sortknobs-pre bin/lEdax-sortknobs-pre-dup
-
-bench/race.sh -d 60 -p problem/fforum-40-59.obf  -r 3 -c "0 1 2 3" lEdax-sortknobs-pre lEdax-sortknobs-pre-dup lEdax-sortknobs-post lEdax-sortknobs-post
-bench/race.sh -d 22 -p problem/bench-midgame.obf -r 3 -c "0 1 2 3" lEdax-sortknobs-pre lEdax-sortknobs-pre-dup lEdax-sortknobs-post lEdax-sortknobs-post
-
-bench/race.sh -d 60 -p problem/fforum-40-59.obf -r 3 -c "4 5" lEdax-sortknobs-pre lEdax-sortknobs-post
-bench/race.sh -d 60 -p problem/fforum-40-59.obf -r 3 -c "4 5" lEdax-sortknobs-post lEdax-sortknobs-pre
+git worktree add /tmp/pre-search 38364ee
+(cd /tmp/pre-search && bench/pgo-aarch64.sh lEdax-search-pre && cp bin/lEdax-search-pre "$OLDPWD/bin/")
+bench/pgo-aarch64.sh lEdax-search-post
+cp bin/lEdax-search-pre bin/lEdax-search-pre-dup
+bench/race.sh -d 60 -p problem/fforum-40-59.obf  -r 3 -c "0 1 2 3" lEdax-search-pre lEdax-search-pre-dup lEdax-search-post
+bench/race.sh -d 22 -p problem/bench-midgame.obf -r 3 -c "0 1 2 3" lEdax-search-pre lEdax-search-pre-dup lEdax-search-post
+bench/race.sh -d 60 -p problem/fforum-40-59.obf -r 3 -c "4 5" lEdax-search-pre lEdax-search-post
+bench/race.sh -d 60 -p problem/fforum-40-59.obf -r 3 -c "4 5" lEdax-search-post lEdax-search-pre
 ```
 
 Not on this list: the two search-altering hash experiments (bucket-aligned

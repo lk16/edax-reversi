@@ -2045,3 +2045,48 @@ and were not reproduced.
   pair tables saves 4-8 loads (`llvm-mca` -2% to -8%) but raises A53-geometry
   D1 misses 9-19% and LL misses 7-31%. Wide index loads plus lane extraction
   are no faster on znver2; branchless `eval_scale` is a wash. All rejected.
+
+## Wave 4 and the final build (2026-12-04)
+
+### Wave 4
+
+* **Skipping the hash recompute on `NWS_midgame`'s no-move recursions** (safe
+  wrapper/body split, no flag): node-identical, but the best variant is still
+  +0.003% Ir on midgame and the ceiling is about 0.01%. Closed. (Agent
+  measurement.)
+* **Retuning move-ordering weights:** only `W_LOW_PARITY` 8 -> 256 held up
+  (shipped, `e4737ba`): -0.5% nodes on endgame sets, answers unchanged. Larger
+  combinations that won on the two race workloads lost 2.5-4% on held-out
+  midgame positions. A meaningless tie-break control moves node counts by up
+  to a few percent, so treat smaller single-workload wins as noise.
+* **Compiler flags:** no Makefile change. `-fno-pie -no-pie` gives about -4% Ir
+  on x86 but -1.3% / -0.2% on aarch64 with no identified mechanism;
+  `-fno-stack-protector` gives -0.2 to -0.8% on both at a hardening cost;
+  `-fno-plt`, `-funroll-loops`, `-fipa-pta`, inline limits: nothing on ARM.
+  (Agent measurement.)
+
+### `bench-high` caught a regression the race workloads missed
+
+`5b05595` (move-ordering knobs) passed the gate and sped up both race
+workloads, but on `bench-high -d 39` the build containing it searched 20% more
+nodes and ran 18% slower than the session start. Isolated (table in the
+revert's commit message): `inc_sort_depth={0,-1,-2}` is the cause and is
+reverted; `SORT_DEPTH_MAX=1` is kept and is a win there. The `5b05595` figures
+earlier in this document describe both knobs together and are superseded.
+**Check any search-altering change on `bench-high` before shipping it.**
+
+### Final table
+
+x86 gcc PGO, `race.sh`, two lanes each of the session start (`baae5ea`) and
+the final build:
+
+| workload | start, best | final, best | time | start nodes | final nodes | noise (start dup) |
+|---|---:|---:|---:|---:|---:|---:|
+| `fforum-40-59 -d 60`, `-r 8` | 10.555 s | 9.998 / 9.955 s | **-5.3 / -5.7%** | 306676946 | 294702609 | -0.09% |
+| `bench-midgame -d 22`, `-r 8` | 5.716 s | 5.626 / 5.647 s | **-1.6 / -1.2%** | 120074368 | 120225684 | +0.16% |
+| `bench-high -d 39`, `-r 1` | 280.5 s | 257.6 / 254.1 s | **-8.2 / -9.4%** | 8382146574 | 7753439776 | -0.34% |
+
+The 20% target was not reached. Gate for future work: `fforum-1-19 -n 1 -l 60`
+2226972 nodes, `fforum-20-39` 109503399, x86 and aarch64. Per-position scores
+and PVs match the session start on the first two workloads; on `bench-high`
+they were not compared.
