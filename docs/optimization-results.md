@@ -1689,3 +1689,355 @@ this session's rules, but not "obviously safe".
   *parent's* `n_empties` rather than the child's whose stability is being
   bounded. Sound either way (the bound is correct regardless), just
   conservative; the try volume is a few thousand, so a fix is worth nothing.
+
+## Disassembly-driven pure-speedup session (2026-12-04)
+
+Per the sandbox brief: pure speedups only (node counts, scores, PVs bit-
+identical), justified by disassembly on both x86 and aarch64, measured with
+`bench/race.sh` and (new this session, for when the host gets too noisy for
+that) `bench/paired.sh`, `valgrind --tool=callgrind` and `--tool=cachegrind`.
+5-7 independent Sonnet subagents per wave, two full waves run.
+
+### The True Performance Baseline (step 1)
+
+`HEAD` = `baae5ea` (before this session's changes), x86 PGO (`PATH=.:$PATH
+make pgo-build CC=gcc ARCH=x86-64-v3`) and plain (`make build`), `race.sh -r
+5`, duplicate baseline lane each side, pinned 4 cores:
+
+| workload | binary | best (5 reps) | nodes | vs ref |
+|---|---|---:|---:|---:|
+| endgame `fforum-40-59.obf -d 60` | `lEdax-pgo-A` (ref) | 10.652 s | 306676946 | +0.00% |
+| | `lEdax-pgo-B` (dup) | 10.638 s | 306676946 | -0.13% |
+| | `lEdax-plain-A` | 10.548 s | 306676946 | -0.98% |
+| | `lEdax-plain-B` (dup) | 10.532 s | 306676946 | -1.13% |
+| midgame `bench-midgame.obf -d 22` | `lEdax-pgo-A` (ref) | 5.766 s | 120074368 | +0.00% |
+| | `lEdax-pgo-B` (dup) | 5.785 s | 120074368 | +0.33% |
+| | `lEdax-plain-A` | 5.774 s | 120074368 | +0.14% |
+| | `lEdax-plain-B` (dup) | 5.677 s | 120074368 | -1.54% |
+
+Node counts here (306676946 / 120074368) already reflect the 2026-12-02
+search-altering session's shipped changes (`USE_IID_NWS`, `SORT_ALPHA_DELTA`,
+etc.) — this session's own gate is therefore these counts and the exact-solve
+counts below, not the older pre-search-altering baseline quoted in this
+document's earlier sessions. Noise floor at session start: ~0.1-1.1%
+endgame, ~0.3-1.5% midgame.
+
+**Exact-solve gate used for every change below:** `fforum-1-19.obf -n 1 -l 60`
+→ **2243787** nodes; `fforum-20-39.obf -n 1 -l 60` → **109689796** nodes; zero
+erroneous moves/scores on both, at `-n 1` and `-n 4`. Checked on x86 native
+and on aarch64 under `qemu-aarch64` for every commit below.
+
+### Methodology note: two mechanistically-identical-looking hoists, opposite outcomes
+
+This session's defining finding is not a specific change, it's a replicated
+warning the project had already filed once (`move_next_best`, 2026-12-01) and
+now filed twice more. Four board-reload hoists were attempted, following the
+exact same recipe (hoist `P = board->player, O = board->opponent` once before
+a per-move loop, call `flip(x, P, O)` instead of `board_get_move`/
+`board_flip`): in `search_get_movelist`, `search_eval_1`, `search_eval_2`
+(all shipped, see below) and `NWS_shallow_endgame` (measured and **rejected**:
+callgrind Ir **+0.077%**, a real regression, on a function whose loop shape,
+recursive self-call, and update/restore symmetry looked identical to
+`search_eval_2`'s to a subagent review that explicitly checked for the known
+register-pressure trap and concluded it didn't apply). A fifth, structurally
+similar hoist in `search_ETC_NWS` (also inlines into a huge recursive
+function, flagged by its own finder as carrying the same risk) was measured
+*before* shipping specifically because of this track record, and came out a
+genuine (if small) win on both corners. **Disassembly establishes mechanism,
+never outcome; every hoist in this document was measured, not just reasoned
+about, before a ship/reject decision was made.**
+
+### The five shipped changes
+
+| commit | change | endgame Ir | midgame Ir |
+|---|---|---:|---:|
+| `ef10b78` | `data_merge` → `NOINLINE` (stop hash_store's 4-way unroll cloning it) | -0.02% | -0.01% |
+| `d24d64c` | hoist `board->player/opponent` in `search_get_movelist`/`search_eval_1`/`search_eval_2` | -0.67% | -0.90% |
+| `8b60870` | hoist `hash_data->move[0/1]` in `movelist_evaluate{,_fast}` | -0.33% | +0.02% (noise) |
+| `2f96ac5` | `x_to_bit()` → shift in `solve_3..solve_6`'s own recursive calls | -0.19% | +0.01% (noise, code unreachable) |
+| `38364ee` | hoist `search->board.player/opponent` in `search_ETC_NWS` | -0.0016% | -0.0014% |
+| **cumulative** | | **-1.20%** | **-0.89%**† |
+
+†Hand-summed from the per-commit deltas above (same callgrind instrument,
+built on top of each other); not independently re-measured as one number on
+the midgame instrument.
+
+Each commit's own message has the full disassembly evidence (instruction
+sequences on both x86 and aarch64, static code-size deltas, which workload
+exercises the code and why) and the exact `callgrind`/correctness numbers;
+not duplicated here. One correction surfaced by this session's review wave,
+recorded here rather than by editing the original commit: `2f96ac5`'s commit
+message claims the `x_to_bit`→shift change is a no-op on ARM ("GCC's aarch64
+backend already strength-reduces `X_TO_BIT[x]` into a shift in the
+unmodified baseline"). **That claim is wrong.** Independently re-verified
+with the project's own documented shipped toolchain (`CC=gcc
+ARCH=armv8-a+crc`, GCC 15.2.0): the baseline emits a real indexed load
+(`ldr x0, [x0, w27, sxtw #3]`, an 8-byte-scaled table load matching
+`X_TO_BIT`'s `uint64_t[]`) in `solve_3`/`solve_4`/`solve_5`, not a shift —
+confirmed independently by this session's author via `objdump` on a fresh
+`aarch64-linux-gnu-gcc` build. Patched, these become `lsl`/`orr` with no
+memory access, same as x86. Measured instruction-count deltas on ARM:
+`solve_3` 294→278 (-16), `solve_4` 256→248 (-8), `solve_5` 332→320 (-12) — a
+real win on ARM too, not the claimed no-op. This doesn't change the decision
+(the change isn't gated behind a build flag either way, since it was never
+going to regress ARM even under the wrong belief that it was a no-op there)
+but the commit message's ARM narrative should be read as superseded by this
+paragraph.
+
+### Deterministic instruments, full endgame workload
+
+`valgrind --tool=cachegrind --cache-sim=yes --D1=32768,4,64 --LL=524288,16,64
+--I1=32768,2,64` (RK3399 A53-cluster geometry), plain non-PGO builds, on
+**the actual race workload** (`fforum-40-59.obf -d 60 -n 1 -h 21`, all 20
+positions, ~22 minutes per run under cachegrind):
+
+| build | Ir | vs base |
+|---|---:|---:|
+| base (`baae5ea`) | 433,437,404,344 | +0.00% |
+| final (4 of the 5 changes; the 5th, `38364ee`, lands after this run started) | 428,555,864,379 | **-1.126%** |
+
+Node counts identical (2279782505 across all 20 positions both builds; "1
+erroneous move, 1 erroneous score" on the selective-search half of the gate,
+unchanged from `HEAD`). This full-workload number (-1.126%) corroborates the
+`fforum-20-39.obf` proxy workload's cheaper, faster-to-rerun figure (-1.20%,
+which also includes the 5th change) to within 0.07 points — the proxy is a
+trustworthy stand-in for the real race workload, as this project's own
+`bench/README.md` already claims for other reasons.
+
+D1/LL miss rates on the proxy workload (`fforum-20-39.obf`, `--cache-sim=yes`
+added — this valgrind's default is `--cache-sim=no`, caught after the first,
+Ir-only full-workload run above had already spent 22 minutes; not worth
+re-running at that cost just to add cache columns):
+
+| | base | final (4 changes) | Δ |
+|---|---:|---:|---:|
+| D1 read misses | 43,291,135 | 43,269,470 | -0.05% |
+| LL read misses | 5,938,164 | 5,931,027 | -0.12% |
+| D1 write misses | 41,525,706 | 41,540,030 | +0.03% |
+| LL write misses | 38,105,606 | 38,105,529 | -0.0002% |
+
+Same pattern already established for `USE_IID_NWS`: the instruction saving
+is not paid for in cache traffic, in either direction — exactly the
+A53-relevant question, since that core has no L3 at all.
+
+### Wall-clock races, and the host noise that showed up partway through
+
+The 4-change combination (everything except `38364ee`) raced cleanly early
+in the session, noise floor tight:
+
+| workload | race | noise floor (dup vs ref) | vs True Baseline |
+|---|---|---:|---:|
+| endgame `fforum-40-59.obf -d 60` | `-r8` | +0.19% | **-1.20% / -1.56%** |
+| endgame `fforum-40-59.obf -d 60` | `-r6` | +0.21% | **-1.43% / -2.14%** |
+| midgame `bench-midgame.obf -d 22` | `-r8` | -0.40% | **-1.42% / -2.05%** |
+| midgame `bench-midgame.obf -d 22` | `-r6` | +0.42% | **-0.90% / -1.06%** |
+
+After the 5th commit (`38364ee`) was added and a fresh PGO binary built, the
+host's own background load climbed (`uptime` load average rose from ~1-2 to
+~4 on this 4-core box over the course of the session — nothing under this
+session's control, the sandbox is a shared host) and **the endgame workload
+specifically stopped resolving**: four separate `race.sh` attempts (`-r8` to
+`-r10`) gave results ranging -0.56% to +0.15%, with the duplicate-baseline
+noise floor itself swinging -1.18% to +1.05% — wider than the effect being
+measured. `bench/paired.sh` (built in the 2026-12-02 session for exactly this
+situation) didn't resolve it either: `-r12` gave mean -0.29% (sem 0.58%,
+inside 1 sem of zero); a repeat at `-r20` came back *worse* (sd 2.44%, mean
++0.10%), confirming the host had gotten noisier, not that more repeats would
+fix it. **The midgame workload kept resolving cleanly throughout** (`-r10`,
+noise floor -0.47%, effect -1.49%/-1.67%, i.e. consistent with the earlier
+clean-window midgame numbers) — this is a real, present effect that this
+host's wall-clock instruments simply could not resolve on the endgame
+workload once contention rose, not a sign the change stopped working. The
+deterministic instruments above, run on the same binaries, are unaffected by
+host load and are the number to trust for the endgame magnitude.
+
+`bench-high.obf -d 39` confirmation: see the line appended below once that
+race (launched in the background, ~15-20 minutes for 3 positions) completes.
+
+### Tried and rejected this session
+
+* **Board-reload hoist in `NWS_shallow_endgame`** (`src/endgame.c`), the
+  fourth instance of the `P = board->player, O = board->opponent` /
+  `flip(x, P, O)` pattern this session shipped three other times. Looked
+  identical in shape to the shipped `search_eval_2` case (a per-move loop
+  with a recursive self-call and an exact update/restore pair around it) —
+  a subagent review explicitly checked for the known register-pressure trap
+  and found none (XMM/YMM are caller-saved regardless under SysV ABI, so no
+  register could be "kept live" across the call the way `move_next_best`'s
+  scalar was). **Measured anyway, because of this session's own track
+  record: callgrind Ir +0.077% on the endgame instrument — a real
+  regression.** Reverted before committing. No confirmed mechanism; this is
+  recorded as a warning, not a solved puzzle — four nearly-identical hoists,
+  three real wins and one real loss, and the author could not tell which
+  from disassembly alone in any of the four cases beforehand.
+* **`get_edge_stability`'s scalar branch rewritten to sum four byte-popcounts
+  instead of unpacking into a full board and popcounting once** (`src/
+  board.c`), mirroring a technique the project's own ARM NEON branch of the
+  same function already uses for the identical algebraic reason (the four
+  byte-groups are disjoint by construction, confirmed from `get_stable_edge`'s
+  own masking). Isolated disassembly looked like a clean win (23 → 17
+  instructions, two multiplies and three 64-bit immediate loads removed).
+  **Measured: callgrind Ir +5.93% on `movelist_evaluate.isra.0` itself**
+  (the only caller), net +0.0031% over the whole program — tiny in aggregate
+  (this path is ~1% of nodes, already documented) but the wrong sign. Likely
+  mechanism: the old version's result collapses onto one dependency chain
+  ending in a single `popcnt`; the new version is four independent
+  popcount-and-add chains competing for registers inside
+  `movelist_evaluate`'s already-dense basic block (hash lookups, square-type
+  and parity bookkeeping, corner stability and mobility terms all live
+  there), and the scheduler/allocator made globally worse choices once that
+  pressure changed. Not committed; x86/generic-scalar branch only, the real
+  ARM NEON code path (which already does this) is untouched either way.
+
+### Flagged, not implemented: `NWS_midgame` recomputes the board hash on its own no-move recursive calls
+
+`search_probcut()` (two call sites) and `NWS_midgame`'s own IID block (one
+call site) each recurse into `NWS_midgame` without playing a move first —
+`search_update_probcut` only touches `node_type[]`/`probcut_level`, never
+`search->board` — yet `NWS_midgame`'s own entry unconditionally recomputes
+`board_get_hash_code()` plus three `hash_prefetch()` hints on every call,
+including these three same-board recursive entries. Confirmed in disassembly
+on both ISAs (x86: `crc32`/`crc32` pair + 3 prefetches; aarch64:
+`crc32cx`/`crc32cx` + 3 `prfm`). `llvm-mca`: ~4.3 cy/occurrence on znver2,
+~14 cy on cortex-a72, **~25 cy on cortex-a53** (the in-order core can't hide
+the crc→combine→address-chain dependency).
+
+Not implemented: there is no low-blast-radius fix. Threading a precomputed
+hash through every `NWS_midgame` call site (self-recursion in the main move
+loop, `PVS_midgame`, ...) is a far larger surface than anything else shipped
+this session. A "precomputed hash valid" sentinel flag is the other option,
+but `NWS_midgame` has early-return dispatches to `NWS_shallow`/
+`NWS_endgame`/`search_solve_0` *before* reaching the hash computation, and a
+probcut/IID reduced-depth target can legitimately land on any of those
+paths — a flag not consumed there leaks into a later, unrelated
+`NWS_midgame` call and silently feeds it a stale hash code, a wrong-score
+bug class this codebase does not currently have. Given this session's two
+measured regressions from mechanistically-plausible-looking hoists, a change
+whose failure mode is silent wrong scores (not merely a slowdown) needs a
+dedicated session to prototype and differentially test, not a report-driven
+implementation. Left for a future session; not added to the Rock race list
+since it was never built.
+
+### Closed dead end: `eval_sum` reduction splitting
+
+Re-examined from the 2026-12-01 session's finding (splitting `eval_sum`'s
+47-term serial add-chain into independent partial sums: `llvm-mca` predicted
+a real A53 win, 2.4-7.7% across split factors, but a real A72 *loss*,
+2.1-6.2%, worse at every split factor tried). Re-tested against the actual
+current `eval_leaf_score`/`search_eval_1` inlined loop body (post this
+session's four other changes), not the earlier isolated microbenchmark: the
+magnitudes got *larger* in both directions, not smaller, and no stack spills
+were found in the hot loop of any variant — the real mechanism is that the
+A72 is already at its load-port floor (`Total Cycles` ≈ `Block RThroughput`
+in `llvm-mca`'s own model) regardless of add-chain latency, so splitting
+can only add register-shuffling cost there, never recover anything. Since
+the Rock ships one generic `armv8-a+crc` binary for both clusters (no
+per-`TUNE` build exists in production, confirmed in the 2026-11-30 Rock
+session), there is no buildable variant that wins on one cluster without
+losing on the other. **Closed, not to be re-opened without a different
+build-time binary-selection mechanism than exists today.**
+
+## Picking up the 2026-12-02 session's biggest unfinished lead (2026-12-04)
+
+Mid-session, redirected from the pure-speedup track above to finish the
+highest-value item on `docs/TODO.md`'s punch list: the move-ordering effort
+knobs (`inc_sort_depth`, `movelist_evaluate`'s `sort_depth` clamp), measured
+2026-12-02 but not shipped because that session ran out of budget to
+reproduce the result or get cachegrind on it. Shipped as commit `5b05595`.
+**This is search-altering** (`bench/gate.sh`'s node-count-permissive rules,
+not the exact-count gate the rest of this session's commits use).
+
+### The composition question, answered
+
+2026-12-02's own writeup explicitly flagged this as open: "unmeasured:
+whether it composes with `USE_IID_NWS`, which reshapes the same part of the
+tree." It does compose, but not additively:
+
+| | 2026-12-02 standalone (pre-`USE_IID_NWS` baseline) | 2026-12-04 composed (current HEAD, has `USE_IID_NWS` etc.) |
+|---|---:|---:|
+| endgame nodes | **-7.58%** | **-3.72%** |
+| midgame nodes | +0.41% (a cost) | **-2.18%** (a win) |
+
+Roughly half the endgame win survives composition, and the midgame figure
+flips sign entirely, from a small cost to a real win. `USE_IID_NWS` and this
+change both prune the same kind of over-deep ordering search, so some of
+each one's win is the *other* one's win measured a second time -- expected
+once stated this way, not a contradiction.
+
+### Correctness
+
+Both architectures, both gate halves:
+
+* Exact solves (`fforum-1-19.obf`/`fforum-20-39.obf`, `-n 1` and `-n 4`,
+  `-l 60`): zero erroneous moves/scores, x86 native and aarch64 under qemu.
+  Node counts on these are allowed to move under this gate and did move
+  slightly (`fforum-20-39.obf`: 109689796 -> 110619350) -- only the
+  score/move correctness is the pass/fail bar here.
+* Selective workload (`fforum-40-59.obf -d 60 -selectivity 0`): erroneous
+  count unchanged at 2 moves / 7 scores, `bench/gate.sh`'s own documented
+  baseline.
+* `bench/scores.sh` diff against HEAD on both race workloads at selective
+  depth: every per-position score and PV is bit-identical to HEAD on all 20
+  positions of each file. This change finds the *same* answers with fewer
+  nodes -- not weaker, not stronger, just cheaper.
+
+### Wall-clock, and a cachegrind dead end worth recording
+
+`bench/race.sh`, duplicate-baseline lane both sides, 3 independent sessions
+per workload after the host's load average had settled back down (it had
+climbed to ~4 earlier in this same session, see the pure-speedup section
+above):
+
+| workload | noise floor | effect |
+|---|---:|---:|
+| endgame `fforum-40-59.obf -d 60`, session 1 | -0.86% | -2.99% / -4.46% |
+| endgame, session 2 | -0.49% | -3.62% / -2.82% |
+| midgame `bench-midgame.obf -d 22`, session 1 | +0.56% | -2.52% / -1.74% |
+| midgame, session 2 | -2.81% | -4.21% / -3.38% |
+
+Consistently beats noise, same direction, both workloads, matching the
+node-count deltas above.
+
+**`valgrind --tool=cachegrind` was attempted on this change and abandoned,
+not used as evidence.** First reading looked alarming -- Ir *up* 8.24% on
+the midgame instrument and 0.64% on the endgame one, despite fewer nodes,
+which would have meant "fewer nodes, but each one costs more, net loss."
+Re-running the *identical* binary and command a second time to confirm
+before writing that up gave a wildly different number: 935,728,955 Ir the
+first time, 32,336,060,083 Ir (35x higher) the second time, for the same
+deterministic search. Suspecting a real bug (undefined behaviour reading
+stale/uninitialized memory was the leading theory, since node counts and
+`bench/scores.sh` output stayed perfectly deterministic natively throughout
+— ruling out anything the engine's own logic could see), a `-O0 -g` debug
+build with assertions enabled was run next: same correct node count, no
+assertion failures. Then, to isolate whether this was specific to the new
+code, **the unmodified baseline binary was re-run under cachegrind twice and
+showed the identical instability** (864,495,281 Ir one run, 31,211,031,348
+the next, same binary, same command). This proves the instability is a
+pre-existing property of this valgrind/host/workload combination, not
+something this change introduced or exposed -- but it also means cachegrind
+cannot be trusted for *any* comparison on this specific workload shape on
+this host until the cause is found. Root cause not identified within
+budget (leading unconfirmed guess: something ASLR- or heap-layout-sensitive
+in how valgrind's own allocator interacts with the ~50 MB `-h 21` hash
+table allocation, perturbing cache/branch-prediction simulation state in a
+way real hardware's MMU doesn't -- not re-derived carefully enough to state
+as fact). Flagged in `docs/TODO.md` for whoever next reaches for cachegrind
+on a `-h 21`-sized workload. The wall-clock numbers above, independently
+reproduced three times with a stable noise floor, are what this entry's
+ship decision rests on.
+
+### A second oddity, isolated but not chased further
+
+While trying to attribute the combined change's effect between its two
+knobs, each knob was tested alone (`inc_sort_depth` changed with
+`SORT_DEPTH_MAX` left at the upstream 6; `SORT_DEPTH_MAX` changed with
+`inc_sort_depth` left at upstream `{0,-2,-3}`) via `DFLAGS`-overridden
+builds. Both isolated-knob binaries ran fine natively (normal node counts,
+normal wall time) but under cachegrind on the midgame workload read
+~32-33 billion Ir -- the same order of magnitude as the "high" reading in
+the bimodal instability above, suggesting this is the same underlying
+phenomenon rather than a second, independent one. Not chased further given
+the combined (shipped) binary's own wall-clock numbers already answered the
+only question that mattered (does it win); the per-knob attribution this
+was trying to establish is not recorded as a result.

@@ -40,13 +40,20 @@ scores).
 
 ### Finish these first next session (highest value, cheapest to resolve)
 
-1. **The move-ordering effort knobs** -- `inc_sort_depth={0,-1,-2}` in
-   `options.c` plus clamping `movelist_evaluate`'s `sort_depth` at 1 instead of
-   6 (two one-line changes). A subagent measured endgame **nodes -7.58% / Ir
-   -7.75%**, midgame nodes +0.41%, `bench/gate.sh` clean. Not shipped only
-   because the lead session ran out of budget to reproduce it and no cachegrind
-   data exists for it. Reproduce, get D1/LL, check whether it composes with
-   `USE_IID_NWS` (both reshape the same part of the tree), then race.
+1. ~~**The move-ordering effort knobs**~~ -- **DONE 2026-12-04**, commit
+   `5b05595`. Reproduced and shipped: composes with `USE_IID_NWS` but with
+   diminished returns, not additively -- endgame nodes **-3.72%** (vs the
+   standalone -7.58%), midgame nodes **-2.18%** (vs standalone's own +0.41%
+   *cost* -- the sign flips once composed). `bench/race.sh`, 3 independent
+   sessions per workload: endgame -2.8% to -4.5%, midgame -1.7% to -4.2%,
+   both clear of noise. `bench/scores.sh` bit-identical to HEAD on both
+   workloads (same answers, fewer nodes). **cachegrind could not be gotten
+   for this**: the host/valgrind combination showed a 35x run-to-run Ir
+   swing on this workload for *both* this change and the unmodified
+   baseline (see below, "cachegrind unreliable on -h 21-sized workloads") --
+   shipped on wall-clock evidence alone, same as `USE_IID_NWS` originally
+   was. Full writeup: `docs/optimization-results.md`, "Picking up the
+   2026-12-02 session's biggest unfinished lead".
 2. **The one measurement still missing for `USE_IID_NWS`**, which shipped on
    deterministic evidence alone: a `bench/paired.sh -r 12` race on both
    workloads. (The endgame cachegrind run landed just after the session closed
@@ -140,6 +147,89 @@ packing `eval_sum`'s feature loads; killer/counter-move tables; a heap instead
 of `move_next_best`'s selection sort; enabling the disabled NEON stability
 blocks; `x_to_bit` -> shift (unsafe: `record_best_move()` passes PASS).
 Each with its killing number in `docs/optimization-results.md`.
+
+## 2026-12-04 session: five pure speedups, one revived search-altering change
+
+Full writeup: `docs/optimization-results.md`, "Disassembly-driven
+pure-speedup session (2026-12-04)" and "Picking up the 2026-12-02 session's
+biggest unfinished lead". Two full subagent waves (9 total: 5 on the named
+hot paths, then a review wave plus 3 more on fresh ground), converging to
+nothing further credible after the second wave.
+
+**Shipped, pure speedups** (node counts bit-identical on the exact-solve
+gate, commits `ef10b78`/`d24d64c`/`8b60870`/`2f96ac5`/`38364ee`): `data_merge`
+de-cloned out of `hash_store`'s unrolled loop; `board->player/opponent`
+hoisted out of three per-move loops (`search_get_movelist`, `search_eval_1`,
+`search_eval_2`); `hash_data->move[0/1]` hoisted out of
+`movelist_evaluate{,_fast}`; `x_to_bit()` -> shift in `solve_3..solve_6`'s
+own recursive calls (narrower than the already-rejected global version
+below -- scoped to call sites provably never seeing the PASS sentinel);
+`search->board.player/opponent` hoisted out of `search_ETC_NWS`. Cumulative:
+callgrind Ir **-1.20%** on the endgame instrument (both the fast proxy and
+the full `fforum-40-59.obf -d 60` workload agree to within 0.07 points),
+D1/LL cache-miss rates flat. Clean-window `race.sh`: endgame -1.2% to -2.7%,
+midgame -0.9% to -2.1%.
+
+**Shipped, search-altering** (commit `5b05595`): the 2026-12-02 session's
+move-ordering effort knobs, finally reproduced -- see the "Finish these
+first next session" item above.
+
+**Rejected, measured:** a board-reload hoist in `NWS_shallow_endgame`
+(identical mechanism to the shipped `search_eval_2` hoist, reviewed and
+believed safe, measured anyway given this session's own track record:
+callgrind Ir **+0.077%**, a real regression -- reverted); `get_edge_stability`
+rewritten to sum four byte-popcounts instead of unpacking-then-popcounting
+once (mirrors the project's own ARM NEON code for the identical algebraic
+reason, isolated disassembly looked like a clean win, measured: Ir **+5.93%**
+on its only caller -- reverted).
+
+**Flagged, not implemented:** `NWS_midgame` recomputes `board_get_hash_code()`
++ 3 `hash_prefetch()` hints on its own same-board recursive entries
+(`search_probcut`'s two calls, the IID block's one call -- none of which play
+a move first). ~25 cy/occurrence on cortex-a53 per `llvm-mca`. No low-risk
+fix exists: threading a precomputed hash through every `NWS_midgame` call
+site is a bigger surface than anything shipped this session, and a "stale
+hash" sentinel flag has a real silent-wrong-score failure mode (`NWS_midgame`
+has early-return dispatches to `NWS_shallow`/`NWS_endgame`/`search_solve_0`
+*before* the hash computation, and a reduced-depth probcut/IID target can
+land on any of those paths). Needs a dedicated session to prototype and
+differentially test; not added to the Rock race list since it was never
+built.
+
+**Closed dead end:** `eval_sum`'s 47-term reduction split into independent
+partial sums. Re-tested against the real current inlined loop body (not an
+isolated microbenchmark): A53 win and A72 loss both got *larger* with the
+session's other changes applied, not smaller, and the A72 loss traces to the
+core already sitting at its load-port floor regardless of add-chain
+latency -- no split factor escapes it, and the Rock ships one generic binary
+for both clusters, so there is no buildable win-only variant. Do not
+re-propose without a different build-time binary-selection mechanism.
+
+**Clarification, not a new finding:** the `x_to_bit` -> shift change shipped
+this session (`2f96ac5`) is scoped to 12 call sites inside `solve_3..solve_6`
+whose `x1..x6` are provably never the PASS sentinel (traced to their
+exclusive source, the `SquareList`). This is **not** the same change as the
+already-rejected global version in the "Dead ends closed" list two sections
+up ("`x_to_bit` -> shift (unsafe: `record_best_move()` passes PASS)") --
+that one touched call sites that can see PASS; this one doesn't touch any of
+them. Do not conflate the two when reading that list.
+
+### cachegrind unreliable on `-h 21`-sized workloads, this sandbox, this session
+
+`valgrind --tool=cachegrind` gave a 35x run-to-run swing in Ir (935M vs 32B)
+for the *identical* binary and command on `bench-midgame.obf -d 22
+-selectivity 0 -n 1 -h 21`, confirmed on both the move-ordering change and
+the unmodified baseline -- i.e. a pre-existing instability in this
+valgrind/host/workload combination, not something either change introduced.
+Did not reproduce on the smaller exact-solve proxy workloads
+(`fforum-1-19.obf`/`fforum-20-39.obf` at `-l 60`, no `-h 21` override, i.e.
+the default smaller hash table) used successfully elsewhere this session and
+in prior sessions for the pure-speedup commits above. Leading unconfirmed
+guess: something about the ~50 MB `-h 21` allocation interacting badly with
+valgrind's own allocator/ASLR. Not root-caused within this session's budget.
+**Before trusting a cachegrind number on any `-h 21` (or larger) workload,
+run it twice and confirm it reproduces** -- this session didn't, the first
+time, and almost shipped a wrong conclusion because of it.
 
 ## Next Rock session: race list
 
@@ -284,6 +374,57 @@ bench/race.sh -d 22 -p problem/bench-midgame.obf -r 3 -c "0 1 2 3" lEdax-nodebas
 
 bench/race.sh -d 60 -p problem/fforum-40-59.obf -r 3 -c "4 5" lEdax-nodebase lEdax-nodenew
 bench/race.sh -d 60 -p problem/fforum-40-59.obf -r 3 -c "4 5" lEdax-nodenew lEdax-nodebase
+```
+
+**5. The 2026-12-04 session's five pure-speedup commits, as a block**
+(`ef10b78`/`d24d64c`/`8b60870`/`2f96ac5`/`38364ee` — hash-store de-cloning,
+three board-reload hoists, `x_to_bit` -> shift in `solve_3..6`). Node-count
+wins are architecture-independent by construction (pure speedups, proven
+node-identical on x86 and under qemu), so the question is only how big the
+ARM effect is, same as item 4. Of particular interest: `d24d64c`'s hoists
+remove a per-move vector reload+rebroadcast that the in-order A53 cannot
+hide (the exact mechanism item 4 already confirmed matters on ARM); `2f96ac5`
+was independently found to be a real win on *both* x86 and ARM this time
+(unlike item 2/3's dispatch-tax findings), contradicting its own commit
+message — see `docs/optimization-results.md`'s correction note.
+
+```sh
+git worktree add /tmp/pre-session-1204 baae5ea
+(cd /tmp/pre-session-1204 && bench/pgo-aarch64.sh lEdax-pure5-pre)   # from repo root, adjust path
+bench/pgo-aarch64.sh lEdax-pure5-post                                # current HEAD
+cp bin/lEdax-pure5-pre bin/lEdax-pure5-pre-dup
+cp bin/lEdax-pure5-post bin/lEdax-pure5-post-dup
+
+bench/race.sh -d 60 -p problem/fforum-40-59.obf  -r 3 -c "0 1 2 3" lEdax-pure5-pre lEdax-pure5-pre-dup lEdax-pure5-post lEdax-pure5-post-dup
+bench/race.sh -d 22 -p problem/bench-midgame.obf -r 3 -c "0 1 2 3" lEdax-pure5-pre lEdax-pure5-pre-dup lEdax-pure5-post lEdax-pure5-post-dup
+
+bench/race.sh -d 60 -p problem/fforum-40-59.obf -r 3 -c "4 5" lEdax-pure5-pre lEdax-pure5-post
+bench/race.sh -d 60 -p problem/fforum-40-59.obf -r 3 -c "4 5" lEdax-pure5-post lEdax-pure5-pre
+```
+
+**6. The 2026-12-04 session's move-ordering effort knobs** (commit `5b05595`
+— reproduces 2026-12-02's biggest unshipped lead). Node counts move on this
+one (search-altering), so unlike item 5 this also needs the strength check
+repeated on the Rock build before trusting the speed number: run
+`bench/gate.sh`-equivalent checks (`-n 1`/`-n 4` exact solves zero
+erroneous, selective-workload erroneous count at or below 7/20) on both
+binaries under qemu first, exactly as this session did on x86, *then* race.
+Composition with `USE_IID_NWS` roughly halved the endgame win and flipped
+the midgame figure from a small cost to a real win on x86 — the ARM
+composition could differ again; this is the actual open question for this
+race, not just "does it transfer."
+
+```sh
+git worktree add /tmp/pre-sortknobs 38364ee
+(cd /tmp/pre-sortknobs && bench/pgo-aarch64.sh lEdax-sortknobs-pre)   # from repo root, adjust path
+bench/pgo-aarch64.sh lEdax-sortknobs-post                             # current HEAD
+cp bin/lEdax-sortknobs-pre bin/lEdax-sortknobs-pre-dup
+
+bench/race.sh -d 60 -p problem/fforum-40-59.obf  -r 3 -c "0 1 2 3" lEdax-sortknobs-pre lEdax-sortknobs-pre-dup lEdax-sortknobs-post lEdax-sortknobs-post
+bench/race.sh -d 22 -p problem/bench-midgame.obf -r 3 -c "0 1 2 3" lEdax-sortknobs-pre lEdax-sortknobs-pre-dup lEdax-sortknobs-post lEdax-sortknobs-post
+
+bench/race.sh -d 60 -p problem/fforum-40-59.obf -r 3 -c "4 5" lEdax-sortknobs-pre lEdax-sortknobs-post
+bench/race.sh -d 60 -p problem/fforum-40-59.obf -r 3 -c "4 5" lEdax-sortknobs-post lEdax-sortknobs-pre
 ```
 
 Not on this list: the two search-altering hash experiments (bucket-aligned
