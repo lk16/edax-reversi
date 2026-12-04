@@ -50,7 +50,7 @@ enum {
 	W_CORNER_STABILITY = 1 << 11,
 	W_EDGE_STABILITY = 1 << 11,
 	W_POTENTIAL_MOBILITY = 1 << 5,
-	W_LOW_PARITY = 1 << 3,
+	W_LOW_PARITY = 1 << 8,
 	W_MID_PARITY = 1 << 2,
 	W_HIGH_PARITY = 1 << 1,
 };
