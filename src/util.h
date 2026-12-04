@@ -41,6 +41,19 @@ struct Line;
 #endif
 
 /*
+ * -O3/-Ofast's tree-loop-distribution pass can fission a single hot loop
+ * into several once the loop body shrinks (e.g. after a redundant-load
+ * hoist), which can cost more instructions than it saves.  Use on a function
+ * only after confirming by disassembly that distribution happens there and
+ * that suppressing it is a net win.
+ */
+#if defined(__GNUC__) && !defined(__clang__)
+	#define NO_LOOP_DISTRIBUTION __attribute__((optimize("no-tree-loop-distribution")))
+#else
+	#define NO_LOOP_DISTRIBUTION
+#endif
+
+/*
  * Memory
  */
 size_t adjust_size(const size_t, const size_t);

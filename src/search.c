@@ -753,11 +753,21 @@ void search_swap_parity(Search *search, const int x)
  * @param search Search.
  * @param movelist List of moves.
  */
+// board->player/opponent never change across this loop, but their address is
+// also reachable through `movelist` (search_set_board() points both into the
+// same Search), so the compiler cannot prove a store through `move` doesn't
+// alias `board` and reloads both fields from memory on every legal move.
+// Hoisting them into locals removes that reload; __attribute__((optimize))
+// additionally stops -Ofast's loop distribution from fissioning this one
+// loop into three once the reload is gone, which measured as a net
+// *regression* (more instructions than the un-hoisted loop) on x86.
+NO_LOOP_DISTRIBUTION
 void search_get_movelist(const Search *search, MoveList *movelist)
 {
 	Move *previous = movelist->move;
 	Move *move = movelist->move + 1;
 	const Board *board = &search->board;
+	const uint64_t P = board->player, O = board->opponent;
 	uint64_t moves = board_get_moves(board);
 	int x;
 
@@ -767,13 +777,14 @@ void search_get_movelist(const Search *search, MoveList *movelist)
 	// search_set_board() clears it once for the root movelist; initializing it
 	// at every node of the tree was a store per legal move for nothing.
 	foreach_bit(x, moves) {
-		board_get_move(board, x, move);
+		move->flipped = flip(x, P, O);
+		move->x = x;
 		previous = previous->next = move;
 		++move;
 	}
 	previous->next = NULL;
 	movelist->n_moves = move - movelist->move - 1;
-	assert(movelist->n_moves == get_mobility(board->player, board->opponent));
+	assert(movelist->n_moves == get_mobility(P, O));
 }
 
 /**

@@ -71,6 +71,7 @@ int search_eval_0(Search *search)
 int search_eval_1(Search *search, const int alpha, int beta)
 {
 	const Board *board = &search->board;
+	const uint64_t P = board->player, O = board->opponent;
 	const uint64_t moves = board_get_moves(board);
 	Eval *eval = &search->eval;
 	EvalLeaf leaf;
@@ -97,8 +98,9 @@ int search_eval_1(Search *search, const int alpha, int beta)
 #endif
 		foreach_empty (x, search->empties) {
 			if (moves & x_to_bit(x)) {
-				board_get_move(board, x, &move);
-				if (move_wipeout(&move, board)) {
+				move.flipped = flip(x, P, O);
+				move.x = x;
+				if (move.flipped == O) { // move_wipeout(&move, board)
 					search->n_nodes += n_eval_nodes;
 					return SCORE_MAX;
 				}
@@ -146,6 +148,7 @@ int search_eval_1(Search *search, const int alpha, int beta)
 int search_eval_2(Search *search, int alpha, const int beta)
 {
 	const Board *board = &search->board;
+	const uint64_t P = board->player, O = board->opponent;
 	const uint64_t moves = board_get_moves(board);
 	Move move;
 	int x, bestscore, score;
@@ -159,9 +162,14 @@ int search_eval_2(Search *search, int alpha, const int beta)
 
 	if (moves) {
 		bestscore = -SCORE_INF;
+		// P/O are read once, not reloaded from board every move: each
+		// iteration's search_restore_shallow() is the exact inverse of that
+		// iteration's search_update_shallow(), so board->player/opponent are
+		// always back to their hoisted value before the next move is played.
 		foreach_empty(x, search->empties) {
 			if (moves & x_to_bit(x)) {
-				board_get_move(board, x, &move);
+				move.flipped = flip(x, P, O);
+				move.x = x;
 				search_update_shallow(search, &move);
 					score = -search_eval_1(search, -beta, -alpha);
 				search_restore_shallow(search, &move);
